@@ -1353,7 +1353,7 @@ impl StrataHttpRuntime {
             .arg("-b")
             .arg("2048")
             .arg("-ub")
-            .arg("512")
+            .arg("1024")
             .arg("--jinja")
             .arg("--reasoning-format")
             .arg("deepseek")
@@ -1369,13 +1369,16 @@ impl StrataHttpRuntime {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // Auto-fit VRAM + MoE CPU offload so discrete 8-24 GB GPUs never spill over PCIe
+            // Auto-fit VRAM + MoE CPU offload so discrete 8-24 GB GPUs never spill over PCIe,
+            // and disable mmap so CPU MoE tensors repack into RAM with AVX-512 (~10x faster prefill).
             cmd.arg("--fit")
                 .arg("on")
                 .arg("--fit-target")
                 .arg("768")
                 .arg("--fit-ctx")
-                .arg(ctx_size.to_string());
+                .arg(ctx_size.to_string())
+                .arg("--load-mode")
+                .arg("none");
         }
 
         if use_mlock {
