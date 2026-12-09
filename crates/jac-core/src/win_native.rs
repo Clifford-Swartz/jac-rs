@@ -325,13 +325,68 @@ pub fn render_orbital_icon_frame(size: u32, frame_idx: usize, total_frames: usiz
     rgba
 }
 
-/// Native Windows taskbar & Alt-Tab icon animator (updates `WM_SETICON` for both `ICON_BIG` and `ICON_SMALL`
-/// using pre-allocated `HICON` handles with zero per-frame allocations). No-op on non-Windows.
+/// Render a crisp 16x16 RGBA overlay badge (mini glowing orbital dot) for Windows `ITaskbarList3::SetOverlayIcon`
+/// so animation is clearly visible even when the app is pinned to the Windows 11 taskbar.
+pub fn render_orbital_overlay_frame(size: u32, frame_idx: usize, total_frames: usize) -> Vec<u8> {
+    let total = total_frames.max(1) as f32;
+    let phase = (frame_idx % total_frames.max(1)) as f32 / total;
+    let theta = -std::f32::consts::FRAC_PI_2 + phase * std::f32::consts::TAU;
+
+    let half = size as f32 * 0.5;
+    let orbit_r = size as f32 * 0.30;
+    let dot_x = half + orbit_r * theta.cos();
+    let dot_y = half + orbit_r * theta.sin();
+    let bg_r = size as f32 * 0.48;
+    let dot_r = size as f32 * 0.22;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+
+    for py in 0..size {
+        let y = py as f32 + 0.5;
+        for px in 0..size {
+            let x = px as f32 + 0.5;
+            let dc = ((x - half).powi(2) + (y - half).powi(2)).sqrt();
+            let dd = ((x - dot_x).powi(2) + (y - dot_y).powi(2)).sqrt();
+
+            let bg_a = ((bg_r - dc) / 1.2 + 0.5).clamp(0.0, 1.0);
+            if bg_a < 0.01 {
+                continue;
+            }
+            let rim = (1.0 - ((dc - (bg_r - 1.1)).abs() / 1.3)).clamp(0.0, 1.0);
+            let dot_a = ((dot_r - dd) / 1.1 + 0.5).clamp(0.0, 1.0);
+            let dot_glow = (-dd / (dot_r * 1.4)).exp() * 0.75;
+
+            let mut r = 18.0 + rim * 120.0;
+            let mut g = 14.0 + rim * 55.0;
+            let mut b = 32.0 + rim * 200.0;
+
+            let spark = (dot_a + dot_glow * (1.0 - dot_a)).clamp(0.0, 1.0);
+            r = r + (255.0 - r) * spark;
+            g = g + (140.0 + 115.0 * dot_a - g) * spark;
+            b = b + (255.0 - b) * spark;
+
+            let idx = ((py * size + px) * 4) as usize;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = (bg_a * 245.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    rgba
+}
+
+/// Native Windows taskbar & Alt-Tab icon animator:
+/// - Updates `WM_SETICON` (`ICON_BIG` + `ICON_SMALL`) with 24 pre-allocated 64x64 orbital `HICON`s
+///   (animates unpinned taskbar icon + Alt-Tab preview).
+/// - Drives COM `ITaskbarList3` (`SetOverlayIcon` + `TBPF_INDETERMINATE` progress sweep) so the taskbar
+///   visibly animates **even when JAC is pinned to the Windows 11 taskbar**.
 #[cfg(windows)]
 pub struct TaskbarIconAnimator {
     hwnd: Option<isize>,
     idle_icon: Option<isize>,
     frames: Vec<isize>,
+    overlay_frames: Vec<isize>,
+    taskbar: Option<windows::Win32::UI::Shell::ITaskbarList3>,
+    taskbar_init_tried: bool,
     current_frame: Option<usize>,
     last_step: Instant,
     was_active: bool,
@@ -339,7 +394,7 @@ pub struct TaskbarIconAnimator {
 
 #[cfg(windows)]
 impl TaskbarIconAnimator {
-    pub fn new(idle_png_bytes: &[u8]) -> Self {
+    pub fn new(idle_png_bytes: &[u8], initial_hwnd: Option<isize>) -> Self {
         let size = 64u32;
         let idle_icon = image::load_from_memory(idle_png_bytes)
             .ok()
@@ -351,25 +406,31 @@ impl TaskbarIconAnimator {
             .and_then(|rgba| create_hicon_from_rgba(&rgba, size, size));
 
         let mut frames = Vec::with_capacity(ORBIT_ICON_FRAMES);
+        let mut overlay_frames = Vec::with_capacity(ORBIT_ICON_FRAMES);
         for i in 0..ORBIT_ICON_FRAMES {
             let rgba = render_orbital_icon_frame(size, i, ORBIT_ICON_FRAMES);
             if let Some(h) = create_hicon_from_rgba(&rgba, size, size) {
                 frames.push(h);
             }
+            let ov = render_orbital_overlay_frame(16, i, ORBIT_ICON_FRAMES);
+            if let Some(h) = create_hicon_from_rgba(&ov, 16, 16) {
+                overlay_frames.push(h);
+            }
         }
 
         Self {
-            hwnd: None,
+            hwnd: initial_hwnd,
             idle_icon,
             frames,
+            overlay_frames,
+            taskbar: None,
+            taskbar_init_tried: false,
             current_frame: None,
             last_step: Instant::now(),
             was_active: false,
         }
     }
 
-    /// Advance the taskbar icon animation if `active` (streaming/thinking) or finishing its current orbit back
-    /// to 12 o'clock. Returns `true` while still animating (caller should schedule a ~75ms repaint).
     pub fn tick(&mut self, active: bool) -> bool {
         if self.frames.is_empty() {
             return false;
@@ -381,9 +442,7 @@ impl TaskbarIconAnimator {
         if !active && self.current_frame.is_none() {
             if self.was_active {
                 self.was_active = false;
-                if let Some(h) = self.idle_icon {
-                    apply_hicon(hwnd, h);
-                }
+                self.set_idle_chrome(hwnd);
             }
             return false;
         }
@@ -393,7 +452,7 @@ impl TaskbarIconAnimator {
             self.was_active = true;
             self.current_frame = Some(0);
             self.last_step = Instant::now();
-            apply_hicon(hwnd, self.frames[0]);
+            self.set_active_frame(hwnd, 0, true);
             return true;
         }
 
@@ -404,16 +463,70 @@ impl TaskbarIconAnimator {
                 if !active && next == 0 {
                     self.current_frame = None;
                     self.was_active = false;
-                    if let Some(h) = self.idle_icon {
-                        apply_hicon(hwnd, h);
-                    }
+                    self.set_idle_chrome(hwnd);
                     return false;
                 }
                 self.current_frame = Some(next);
-                apply_hicon(hwnd, self.frames[next]);
+                self.set_active_frame(hwnd, next, false);
             }
         }
         true
+    }
+
+    fn ensure_taskbar(&mut self) {
+        if self.taskbar_init_tried {
+            return;
+        }
+        self.taskbar_init_tried = true;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if let Ok(tb) = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+                if tb.HrInit().is_ok() {
+                    self.taskbar = Some(tb);
+                }
+            }
+        }
+    }
+
+    fn set_active_frame(&mut self, hwnd_raw: isize, idx: usize, start_progress: bool) {
+        apply_hicon(hwnd_raw, self.frames[idx]);
+        self.ensure_taskbar();
+        if let Some(ref tb) = self.taskbar {
+            use windows::core::w;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::Shell::TBPF_INDETERMINATE;
+            use windows::Win32::UI::WindowsAndMessaging::HICON;
+            let hwnd = HWND(hwnd_raw as *mut _);
+            unsafe {
+                if start_progress {
+                    let _ = tb.SetProgressState(hwnd, TBPF_INDETERMINATE);
+                }
+                if let Some(&ov) = self.overlay_frames.get(idx) {
+                    let _ = tb.SetOverlayIcon(hwnd, HICON(ov as *mut _), w!("JAC generating"));
+                }
+            }
+        }
+    }
+
+    fn set_idle_chrome(&mut self, hwnd_raw: isize) {
+        if let Some(h) = self.idle_icon {
+            apply_hicon(hwnd_raw, h);
+        }
+        if let Some(ref tb) = self.taskbar {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::Shell::TBPF_NOPROGRESS;
+            use windows::Win32::UI::WindowsAndMessaging::HICON;
+            let hwnd = HWND(hwnd_raw as *mut _);
+            unsafe {
+                let _ = tb.SetProgressState(hwnd, TBPF_NOPROGRESS);
+                let _ = tb.SetOverlayIcon(hwnd, HICON(std::ptr::null_mut()), PCWSTR::null());
+            }
+        }
     }
 
     fn resolve_hwnd(&mut self) -> Option<isize> {
@@ -434,6 +547,9 @@ impl TaskbarIconAnimator {
 #[cfg(windows)]
 impl Drop for TaskbarIconAnimator {
     fn drop(&mut self) {
+        if let Some(hwnd) = self.hwnd {
+            self.set_idle_chrome(hwnd);
+        }
         use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
         if let Some(h) = self.idle_icon.take() {
             unsafe {
@@ -441,6 +557,11 @@ impl Drop for TaskbarIconAnimator {
             }
         }
         for h in self.frames.drain(..) {
+            unsafe {
+                let _ = DestroyIcon(HICON(h as *mut _));
+            }
+        }
+        for h in self.overlay_frames.drain(..) {
             unsafe {
                 let _ = DestroyIcon(HICON(h as *mut _));
             }
@@ -499,72 +620,33 @@ fn find_own_main_hwnd() -> Option<isize> {
 
 #[cfg(windows)]
 fn create_hicon_from_rgba(rgba: &[u8], width: u32, height: u32) -> Option<isize> {
-    use windows::Win32::Foundation::TRUE;
-    use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPV5HEADER, BI_BITFIELDS,
-        DIB_RGB_COLORS,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    use windows::Win32::UI::WindowsAndMessaging::CreateIcon;
 
-    if rgba.len() != (width * height * 4) as usize {
+    let pixel_count = (width * height) as usize;
+    if rgba.len() != pixel_count * 4 {
         return None;
     }
 
+    let mut bgra = rgba.to_vec();
+    let mut and_mask = Vec::with_capacity(pixel_count);
+    for px in bgra.chunks_exact_mut(4) {
+        and_mask.push(px[3].wrapping_sub(u8::MAX));
+        px.swap(0, 2);
+    }
+
     unsafe {
-        let bmh = BITMAPV5HEADER {
-            bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
-            bV5Width: width as i32,
-            bV5Height: -(height as i32),
-            bV5Planes: 1,
-            bV5BitCount: 32,
-            bV5Compression: BI_BITFIELDS,
-            bV5RedMask: 0x00FF_0000,
-            bV5GreenMask: 0x0000_FF00,
-            bV5BlueMask: 0x0000_00FF,
-            bV5AlphaMask: 0xFF00_0000,
-            ..Default::default()
-        };
-
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hbm_color = CreateDIBSection(
+        CreateIcon(
             None,
-            &bmh as *const BITMAPV5HEADER as *const BITMAPINFO,
-            DIB_RGB_COLORS,
-            &mut bits,
-            None,
-            0,
+            width as i32,
+            height as i32,
+            1,
+            32,
+            and_mask.as_ptr(),
+            bgra.as_ptr(),
         )
-        .ok()?;
-        if hbm_color.is_invalid() || bits.is_null() {
-            let _ = DeleteObject(hbm_color.into());
-            return None;
-        }
-
-        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, rgba.len());
-        for (src_px, dst_px) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            dst_px[0] = src_px[2];
-            dst_px[1] = src_px[1];
-            dst_px[2] = src_px[0];
-            dst_px[3] = src_px[3];
-        }
-
-        let hbm_mask = CreateBitmap(width as i32, height as i32, 1, 1, None);
-        if hbm_mask.is_invalid() {
-            let _ = DeleteObject(hbm_color.into());
-            return None;
-        }
-
-        let ii = ICONINFO {
-            fIcon: TRUE,
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hbm_mask,
-            hbmColor: hbm_color,
-        };
-        let hicon = CreateIconIndirect(&ii).ok();
-        let _ = DeleteObject(hbm_color.into());
-        let _ = DeleteObject(hbm_mask.into());
-        hicon.map(|h| h.0 as isize)
+        .ok()
+        .filter(|h| !h.0.is_null())
+        .map(|h| h.0 as isize)
     }
 }
 
@@ -573,7 +655,7 @@ pub struct TaskbarIconAnimator;
 
 #[cfg(not(windows))]
 impl TaskbarIconAnimator {
-    pub fn new(_idle_png_bytes: &[u8]) -> Self {
+    pub fn new(_idle_png_bytes: &[u8], _initial_hwnd: Option<isize>) -> Self {
         Self
     }
     pub fn tick(&mut self, _active: bool) -> bool {
@@ -593,5 +675,21 @@ mod tests {
         assert_eq!(f6.len(), 64 * 64 * 4);
         assert!(f0.chunks_exact(4).any(|px| px[3] > 200));
         assert_ne!(f0, f6);
+
+        let ov0 = render_orbital_overlay_frame(16, 0, ORBIT_ICON_FRAMES);
+        let ov6 = render_orbital_overlay_frame(16, 6, ORBIT_ICON_FRAMES);
+        assert_eq!(ov0.len(), 16 * 16 * 4);
+        assert_ne!(ov0, ov6);
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+            let h1 = create_hicon_from_rgba(&f0, 64, 64).expect("64x64 HICON creation");
+            let h2 = create_hicon_from_rgba(&ov0, 16, 16).expect("16x16 overlay HICON creation");
+            unsafe {
+                let _ = DestroyIcon(HICON(h1 as *mut _));
+                let _ = DestroyIcon(HICON(h2 as *mut _));
+            }
+        }
     }
 }

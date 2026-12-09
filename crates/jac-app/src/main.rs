@@ -389,6 +389,14 @@ impl JacApp {
             relay_wake.request_repaint();
         });
 
+        let initial_hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle().ok().and_then(|wh| match wh.as_raw() {
+                RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                _ => None,
+            })
+        };
+
         Self {
             engine,
             pal,
@@ -420,7 +428,7 @@ impl JacApp {
             cross_probe_ref: None,
             ctrl_rx,
             relay,
-            taskbar_icon: jac_core::win_native::TaskbarIconAnimator::new(APP_ICON_PNG),
+            taskbar_icon: jac_core::win_native::TaskbarIconAnimator::new(APP_ICON_PNG, initial_hwnd),
             state_snap,
             last_snap: Instant::now() - Duration::from_secs(5),
             snap_dirty: true,
