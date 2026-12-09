@@ -1285,8 +1285,8 @@ impl StrataHttpRuntime {
             .unwrap_or("local-gguf")
             .to_string();
 
-        // Apple Silicon Unified Memory & Performance-core auto-sizing
-        let (ctx_size, threads, use_mlock) = {
+        // Platform-aware context, thread, and VRAM/MoE auto-sizing
+        let (ctx_size, threads, threads_batch, use_mlock) = {
             #[cfg(target_os = "macos")]
             {
                 let mem_gb = macos_sysctl_u64("hw.memsize").unwrap_or(16 << 30) / (1 << 30);
@@ -1310,12 +1310,22 @@ impl StrataHttpRuntime {
                 };
                 let file_gb = std::fs::metadata(gguf_path).map(|m| m.len() / (1 << 30)).unwrap_or(0);
                 // Only mlock when unified memory has >=10 GB headroom above model weights
-                (ctx, p_cores, mem_gb > file_gb + 10)
+                (ctx, p_cores, p_cores, mem_gb > file_gb + 10)
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let ctx = if cfg.strata_context > 0 { cfg.strata_context.min(32768) } else { 16384 };
-                (ctx, 8u64, false)
+                let logical = std::thread::available_parallelism()
+                    .map(|n| n.get() as u64)
+                    .unwrap_or(16);
+                let phys = (logical / 2).max(4);
+                let gen_t = phys.clamp(4, 12);
+                let batch_t = phys.clamp(4, 16);
+                let ctx = if cfg.strata_context > 0 {
+                    cfg.strata_context.min(32768)
+                } else {
+                    32768
+                };
+                (ctx, gen_t, batch_t, false)
             }
         };
 
@@ -1326,8 +1336,8 @@ impl StrataHttpRuntime {
             .arg("127.0.0.1")
             .arg("--port")
             .arg(port.to_string())
-            .arg("-ngl")
-            .arg("99")
+            .arg("-np")
+            .arg("1")
             .arg("-fa")
             .arg("on")
             .arg("--cache-type-k")
@@ -1338,8 +1348,10 @@ impl StrataHttpRuntime {
             .arg(ctx_size.to_string())
             .arg("-t")
             .arg(threads.to_string())
+            .arg("-tb")
+            .arg(threads_batch.to_string())
             .arg("-b")
-            .arg("1024")
+            .arg("2048")
             .arg("-ub")
             .arg("512")
             .arg("--jinja")
@@ -1350,6 +1362,21 @@ impl StrataHttpRuntime {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+
+        #[cfg(target_os = "macos")]
+        {
+            cmd.arg("-ngl").arg("99");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Auto-fit VRAM + MoE CPU offload so discrete 8-24 GB GPUs never spill over PCIe
+            cmd.arg("--fit")
+                .arg("on")
+                .arg("--fit-target")
+                .arg("768")
+                .arg("--fit-ctx")
+                .arg(ctx_size.to_string());
+        }
 
         if use_mlock {
             cmd.arg("--mlock");
