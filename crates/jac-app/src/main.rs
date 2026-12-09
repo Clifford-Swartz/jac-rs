@@ -67,6 +67,8 @@ enum RemoteCmd {
     SendPrompt { prompt: String, new_chat: bool },
     NewChat,
     SelectModel(String),
+    SetEffort(String),
+    Screenshot(Option<PathBuf>),
     Toast(String),
 }
 
@@ -246,6 +248,16 @@ fn spawn_control_server(
                                 .get("model_id")
                                 .and_then(|x| x.as_str())
                                 .map(|s| RemoteCmd::SelectModel(s.to_string())),
+                            "set_effort" => v
+                                .get("effort")
+                                .and_then(|x| x.as_str())
+                                .map(|s| RemoteCmd::SetEffort(s.to_string())),
+                            "screenshot" => Some(RemoteCmd::Screenshot(
+                                v.get("path")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(PathBuf::from),
+                            )),
                             "toast" => v
                                 .get("message")
                                 .and_then(|x| x.as_str())
@@ -334,6 +346,9 @@ struct JacApp {
     last_snap_tab: Option<DockTab>,
     last_snap_msg_count: usize,
     last_snap_streaming: bool,
+    pending_screenshot: Option<PathBuf>,
+    last_screenshot_path: Option<String>,
+    last_screenshot_ms: u64,
 }
 
 impl JacApp {
@@ -425,6 +440,9 @@ impl JacApp {
             last_snap_tab: None,
             last_snap_msg_count: 0,
             last_snap_streaming: false,
+            pending_screenshot: None,
+            last_screenshot_path: None,
+            last_screenshot_ms: 0,
         }
     }
 
@@ -1152,6 +1170,21 @@ impl JacApp {
                 RemoteCmd::SelectModel(model_id) => {
                     self.handle_chat_action(ChatAction::SelectModel(model_id));
                 }
+                RemoteCmd::SetEffort(eff) => {
+                    self.handle_chat_action(ChatAction::CycleEffort(EffortMode::from_str(&eff)));
+                }
+                RemoteCmd::Screenshot(opt_path) => {
+                    let out_path = opt_path.unwrap_or_else(|| {
+                        jac_core::config::jac_home_dir()
+                            .join("screenshots")
+                            .join("jac_snap.png")
+                    });
+                    self.pending_screenshot = Some(out_path);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::UserData::default(),
+                    ));
+                    ctx.request_repaint();
+                }
                 RemoteCmd::Toast(msg) => {
                     self.show_toast(msg);
                 }
@@ -1201,15 +1234,39 @@ impl JacApp {
             .iter()
             .filter(|it| matches!(it.kind, TimelineKind::Tool { .. }))
             .count();
+        let recent_tools: Vec<serde_json::Value> = self
+            .chat
+            .items
+            .iter()
+            .rev()
+            .filter_map(|it| match &it.kind {
+                TimelineKind::Tool {
+                    name,
+                    summary,
+                    status,
+                    ..
+                } => Some(serde_json::json!({
+                    "name": name,
+                    "summary": summary,
+                    "status": format!("{status:?}"),
+                })),
+                _ => None,
+            })
+            .take(10)
+            .collect();
         *self.state_snap.write() = serde_json::json!({
             "ok": true,
             "app": "jac-rs",
             "active_panel": active_panel,
             "streaming": self.chat.streaming,
             "active_model": self.chat.active_model_id,
+            "effort": self.chat.effort.as_str(),
+            "tok_s": self.chat.strata_tok_s,
             "strata_loaded": self.chat.strata_loaded,
             "pcb_revision": self.pcb_revision,
             "cross_probe_ref": self.cross_probe_ref,
+            "last_screenshot": self.last_screenshot_path,
+            "last_screenshot_ms": self.last_screenshot_ms,
             "pcb": {
                 "components": pcb_comps,
                 "tracks": pcb_tracks,
@@ -1220,6 +1277,7 @@ impl JacApp {
             "chat": {
                 "message_count": self.chat.items.len(),
                 "tool_count": tool_count,
+                "recent_tools": recent_tools,
                 "last_assistant_text": last_assistant,
             },
         });
@@ -2508,6 +2566,32 @@ impl eframe::App for JacApp {
                         });
                     });
                 ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        }
+
+        // Save GPU framebuffer screenshot requested via :5055 {"action": "screenshot"}
+        if self.pending_screenshot.is_some() {
+            let shot = ctx.input(|i| {
+                i.raw.events.iter().find_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = shot {
+                if let Some(out_path) = self.pending_screenshot.take() {
+                    if let Some(parent) = out_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let w = img.width() as u32;
+                    let h = img.height() as u32;
+                    if let Some(buf) = image::RgbaImage::from_raw(w, h, img.as_raw().to_vec()) {
+                        if buf.save(&out_path).is_ok() {
+                            self.last_screenshot_path = Some(out_path.display().to_string());
+                            self.last_screenshot_ms = jac_core::types::now_epoch_ms();
+                            self.snap_dirty = true;
+                        }
+                    }
+                }
             }
         }
 
