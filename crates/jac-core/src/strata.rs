@@ -899,7 +899,7 @@ fn http_get_local(port: u16, path: &str) -> Option<(u16, String)> {
     stream.write_all(req.as_bytes()).ok()?;
     let mut raw = Vec::with_capacity(1024);
     let mut buf = [0u8; 2048];
-    while raw.len() < 65_536 {
+    while raw.len() < 262_144 {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => raw.extend_from_slice(&buf[..n]),
@@ -969,6 +969,59 @@ fn probe_strata_http_ready(port: u16) -> bool {
 
 fn probe_llama_server_ready(port: u16) -> bool {
     matches!(http_get_local(port, "/health"), Some((200, _)))
+}
+
+fn probe_llama_reasoning_levels(port: u16) -> Option<Vec<String>> {
+    let (200, body) = http_get_local(port, "/props")? else {
+        return None;
+    };
+    let v: Value = serde_json::from_str(body.trim()).ok()?;
+    let caps = v.get("chat_template_caps")?;
+    if caps.get("supports_reasoning_effort").and_then(|x| x.as_bool()) == Some(false) {
+        return Some(Vec::new());
+    }
+    let levels = caps
+        .get("reasoning_effort_levels")
+        .and_then(|x| x.as_array())?
+        .iter()
+        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+        .collect::<Vec<_>>();
+    Some(levels)
+}
+
+/// Map JAC's `EffortMode` to a `llama-server` OpenAI-compat `reasoning_effort` value
+/// respecting the loaded GGUF's Jinja `chat_template_caps` (e.g. Qwen4 supports
+/// `low`, `high`, `xhigh`, plus `none`/off — rejecting `auto`, `medium`, `max`).
+/// Returning `None` omits the field so the model uses its native default.
+pub fn resolve_llama_reasoning_effort(
+    effort: EffortMode,
+    supported_levels: Option<&[String]>,
+) -> Option<String> {
+    if matches!(effort, EffortMode::Auto) {
+        return None;
+    }
+    if matches!(supported_levels, Some([])) {
+        return None;
+    }
+    if matches!(effort, EffortMode::None) {
+        return Some("none".to_string());
+    }
+    let preferred: &[&str] = match effort {
+        EffortMode::Low => &["low", "minimal"],
+        EffortMode::Medium => &["medium", "high", "low"],
+        EffortMode::High => &["high", "medium", "xhigh", "low"],
+        EffortMode::Max => &["xhigh", "max", "high"],
+        EffortMode::Auto | EffortMode::None => unreachable!(),
+    };
+    if let Some(levels) = supported_levels {
+        for cand in preferred {
+            if let Some(matched) = levels.iter().find(|l| l.eq_ignore_ascii_case(cand)) {
+                return Some(matched.clone());
+            }
+        }
+        return None;
+    }
+    Some(preferred[0].to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -1151,6 +1204,8 @@ pub struct StrataHttpRuntime {
     pub config_path: std::path::PathBuf,
     pub model_name: String,
     pub port: u16,
+    pub is_gguf: bool,
+    pub reasoning_effort_levels: Option<Vec<String>>,
     pub last_used: Instant,
 }
 
@@ -1234,6 +1289,8 @@ impl StrataHttpRuntime {
             config_path: config_path.to_path_buf(),
             model_name,
             port,
+            is_gguf: false,
+            reasoning_effort_levels: None,
             last_used: Instant::now(),
         };
 
@@ -1408,6 +1465,8 @@ impl StrataHttpRuntime {
             config_path: gguf_path.to_path_buf(),
             model_name,
             port,
+            is_gguf: true,
+            reasoning_effort_levels: None,
             last_used: Instant::now(),
         };
 
@@ -1437,6 +1496,7 @@ impl StrataHttpRuntime {
             }
             std::thread::sleep(Duration::from_millis(400));
         }
+        rt.reasoning_effort_levels = probe_llama_reasoning_levels(port);
         rt.last_used = Instant::now();
         Ok(rt)
     }
@@ -1547,5 +1607,28 @@ mod tests {
         assert!(out.contains("Thinking effort level: 0.2"));
         assert!(out.contains(r#"{"name":"read_file","args":{"a":"hi","z":1}}"#));
         assert!(out.contains("<|message_tool|>read_file<|content_text|>ok<|end_message|>"));
+    }
+
+    #[test]
+    fn resolve_llama_reasoning_effort_handles_qwen4_and_generic_templates() {
+        let qwen4: Vec<String> = vec!["low".into(), "high".into(), "xhigh".into()];
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Auto, Some(&qwen4)), None);
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::None, Some(&qwen4)).as_deref(), Some("none"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Low, Some(&qwen4)).as_deref(), Some("low"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Medium, Some(&qwen4)).as_deref(), Some("high"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::High, Some(&qwen4)).as_deref(), Some("high"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Max, Some(&qwen4)).as_deref(), Some("xhigh"));
+
+        let gpt_oss: Vec<String> = vec!["low".into(), "medium".into(), "high".into()];
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Medium, Some(&gpt_oss)).as_deref(), Some("medium"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Max, Some(&gpt_oss)).as_deref(), Some("high"));
+
+        let no_reasoning: Vec<String> = vec![];
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::High, Some(&no_reasoning)), None);
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::None, Some(&no_reasoning)), None);
+
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Auto, None), None);
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::None, None).as_deref(), Some("none"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Max, None).as_deref(), Some("xhigh"));
     }
 }

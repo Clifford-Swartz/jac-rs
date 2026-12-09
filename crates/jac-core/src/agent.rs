@@ -2823,6 +2823,10 @@ impl SseLineDecoder {
 enum EffortTarget<'a> {
     None,
     Strata(&'a EffortMode),
+    LlamaServer {
+        effort: &'a EffortMode,
+        supported_levels: Option<&'a [String]>,
+    },
     OpenRouter(&'a EffortMode),
 }
 
@@ -2935,14 +2939,19 @@ async fn run_turn(
 
         let step_res: Result<()> = if is_strata_http {
             let cfg_path = PathBuf::from(model_id.strip_prefix("local:").unwrap_or(&model_id));
-            let launch_info: Result<(u16, String)> = {
+            let launch_info: Result<(u16, String, bool, Option<Vec<String>>)> = {
                 let mut guard = strata_http.lock().await;
                 let mut shut_down_old = false;
                 let existing = match guard.as_mut() {
                     Some(rt) => {
                         if rt.is_alive() && rt.matches_config(&cfg_path) {
                             rt.last_used = std::time::Instant::now();
-                            Some((rt.port, rt.model_name.clone()))
+                            Some((
+                                rt.port,
+                                rt.model_name.clone(),
+                                rt.is_gguf,
+                                rt.reasoning_effort_levels.clone(),
+                            ))
                         } else {
                             rt.shutdown();
                             *guard = None;
@@ -2970,7 +2979,12 @@ async fn run_turn(
                             let cp_c = cfg_path.clone();
                             match tokio::task::spawn_blocking(move || StrataHttpRuntime::launch(&cp_c, &cfg_c)).await {
                                 Ok(Ok(rt)) => {
-                                    let info = (rt.port, rt.model_name.clone());
+                                    let info = (
+                                        rt.port,
+                                        rt.model_name.clone(),
+                                        rt.is_gguf,
+                                        rt.reasoning_effort_levels.clone(),
+                                    );
                                     *guard = Some(rt);
                                     emit(
                                         &tx,
@@ -2998,7 +3012,12 @@ async fn run_turn(
                         let cp_c = cfg_path.clone();
                         match tokio::task::spawn_blocking(move || StrataHttpRuntime::launch(&cp_c, &cfg_c)).await {
                             Ok(Ok(rt)) => {
-                                let info = (rt.port, rt.model_name.clone());
+                                let info = (
+                                    rt.port,
+                                    rt.model_name.clone(),
+                                    rt.is_gguf,
+                                    rt.reasoning_effort_levels.clone(),
+                                );
                                 *guard = Some(rt);
                                 emit(
                                     &tx,
@@ -3020,9 +3039,17 @@ async fn run_turn(
 
             match launch_info {
                 Err(e) => Err(e),
-                Ok((port, model_name)) => {
+                Ok((port, model_name, is_gguf, supported_levels)) => {
                     let _in_flight = InFlightGuard::enter(&strata_in_flight);
                     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+                    let target = if is_gguf {
+                        EffortTarget::LlamaServer {
+                            effort: &effort,
+                            supported_levels: supported_levels.as_deref(),
+                        }
+                    } else {
+                        EffortTarget::Strata(&effort)
+                    };
                     let res = stream_openai_compat(
                         &http,
                         &url,
@@ -3036,7 +3063,7 @@ async fn run_turn(
                         &mut turn_thinking,
                         &mut turn_text,
                         &mut turn_calls,
-                        EffortTarget::Strata(&effort),
+                        target,
                     )
                     .await;
                     if let Some(ref mut rt) = *strata_http.lock().await {
@@ -3536,6 +3563,14 @@ async fn stream_openai_compat(
                 body["reasoning_effort"] = Value::String(other.as_str().into());
             }
         },
+        EffortTarget::LlamaServer {
+            effort,
+            supported_levels,
+        } => {
+            if let Some(level) = crate::strata::resolve_llama_reasoning_effort(*effort, supported_levels) {
+                body["reasoning_effort"] = Value::String(level);
+            }
+        }
         EffortTarget::OpenRouter(eff) => match eff {
             EffortMode::Auto => {}
             EffortMode::None => {
@@ -3771,14 +3806,25 @@ async fn stream_openai_compat(
         return Ok(());
     }
 
-    if let (EffortTarget::Strata(eff), Some(t0)) = (effort_target, first_tok_t) {
+    let local_effort_label = match effort_target {
+        EffortTarget::Strata(eff) => Some(eff.as_str().to_string()),
+        EffortTarget::LlamaServer {
+            effort,
+            supported_levels,
+        } => Some(
+            crate::strata::resolve_llama_reasoning_effort(*effort, supported_levels)
+                .unwrap_or_else(|| effort.as_str().to_string()),
+        ),
+        _ => None,
+    };
+    if let (Some(active_eff), Some(t0)) = (local_effort_label, first_tok_t) {
         let secs = t0.elapsed().as_secs_f32().max(0.02);
         emit(
             tx,
             wake,
             UiEvent::StrataState {
                 loaded: true,
-                active_effort: Some(eff.as_str().into()),
+                active_effort: Some(active_eff),
                 tok_s: Some(delta_chunks as f32 / secs),
             },
         );

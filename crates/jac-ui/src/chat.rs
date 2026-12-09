@@ -146,6 +146,13 @@ impl ChatState {
         l.starts_with("local:") && l.ends_with(".strata")
     }
 
+    pub fn supports_effort(&self) -> bool {
+        let l = self.active_model_id.to_lowercase();
+        (l.starts_with("local:")
+            && (l.ends_with(".strata") || l.ends_with(".json") || l.ends_with(".gguf")))
+            || l.starts_with("or:")
+    }
+
     pub fn push_user(&mut self, text: String, images: Vec<String>) {
         let now = jac_core::types::now_epoch_ms();
         self.items.push(TimelineItem {
@@ -1079,8 +1086,8 @@ impl ChatState {
                             action = Some(ChatAction::CyclePermission(self.permission));
                         }
 
-                        // Effort pill (Strata models)
-                        if self.is_strata_selected() {
+                        // Effort pill (local Strata/GGUF + OpenRouter models)
+                        if self.supports_effort() {
                             let eff_col = match self.effort {
                                 EffortMode::Auto => pal.accent,
                                 EffortMode::None => pal.dim,
@@ -1099,7 +1106,7 @@ impl ChatState {
                             .corner_radius(999.0);
                             let r = ui
                                 .add(eff_btn)
-                                .on_hover_text("Click to cycle reasoning effort (right-click reverse)");
+                                .on_hover_text("Click to cycle reasoning effort (right-click reverse): Auto · Off · Low · Med · High · Max");
                             if r.clicked() {
                                 self.effort = self.effort.cycle(true);
                                 action = Some(ChatAction::CycleEffort(self.effort));
