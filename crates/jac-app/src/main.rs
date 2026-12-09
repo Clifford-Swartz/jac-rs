@@ -2541,25 +2541,17 @@ impl Drop for JacApp {
     }
 }
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
 fn load_app_icon() -> Option<egui::IconData> {
-    let mut candidates = vec![PathBuf::from("assets/icon.ico")];
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().take(4) {
-            candidates.push(anc.join("assets").join("icon.ico"));
-        }
-    }
-    for p in candidates {
-        if let Ok(img) = image::open(&p) {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            return Some(egui::IconData {
-                rgba: rgba.into_raw(),
-                width: w,
-                height: h,
-            });
-        }
-    }
-    None
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width: w,
+        height: h,
+    })
 }
 
 fn collect_workspace_files(
