@@ -362,7 +362,7 @@ impl ChatState {
                             ui.add_space(4.0);
                         }
 
-                        // Model pill with real glowing violet/accent vector dot
+                        // Model pill with real glowing violet/accent vector dot (clamped to available width so it never overlaps tok/s)
                         let (m_label, is_local) = self.active_model_display();
                         let dot_col = if is_local { pal.violet } else { pal.accent };
                         let pill_bg = if is_local {
@@ -375,12 +375,37 @@ impl ChatState {
                         } else {
                             pal.border_strong
                         };
-                        let galley = ui.painter().layout_no_wrap(
-                            m_label.clone(),
-                            FontId::proportional(11.5),
+                        let max_pill_w = (ui.available_width() - 8.0).max(56.0);
+                        let max_text_w = (max_pill_w - 30.0).max(24.0);
+                        let font = FontId::proportional(11.5);
+                        let mut display_label = m_label.clone();
+                        let mut galley = ui.painter().layout_no_wrap(
+                            display_label.clone(),
+                            font.clone(),
                             pal.fg,
                         );
-                        let pill_w = galley.size().x + 30.0;
+                        if galley.size().x > max_text_w {
+                            let chars: Vec<char> = m_label.chars().collect();
+                            let mut lo = 0usize;
+                            let mut hi = chars.len();
+                            while lo < hi {
+                                let mid = (lo + hi + 1) / 2;
+                                let cand: String = chars[..mid].iter().collect::<String>() + "…";
+                                let g = ui.painter().layout_no_wrap(cand, font.clone(), pal.fg);
+                                if g.size().x <= max_text_w {
+                                    lo = mid;
+                                } else {
+                                    hi = mid - 1;
+                                }
+                            }
+                            display_label = if lo > 0 {
+                                chars[..lo].iter().collect::<String>() + "…"
+                            } else {
+                                "…".into()
+                            };
+                            galley = ui.painter().layout_no_wrap(display_label, font, pal.fg);
+                        }
+                        let pill_w = (galley.size().x + 30.0).min(max_pill_w);
                         let (pr, presp) =
                             ui.allocate_exact_size(Vec2::new(pill_w, 24.0), egui::Sense::click());
                         let fill = if presp.hovered() {
@@ -404,7 +429,10 @@ impl ChatState {
                             pal.fg,
                         );
                         model_anchor = egui::pos2((pr.right() - 420.0).max(16.0), pr.bottom() + 6.0);
-                        if presp.on_hover_text("Switch model (Local / Cloud)").clicked() {
+                        if presp
+                            .on_hover_text(format!("{m_label}\nClick to switch model (Local / Cloud)"))
+                            .clicked()
+                        {
                             self.model_picker_open = !self.model_picker_open;
                             if self.model_picker_open {
                                 self.history_open = false;

@@ -1441,6 +1441,16 @@ impl JacApp {
                 UiEvent::OpenPanel(panel) => {
                     self.open_or_focus_tab(DockTab::Panel(panel));
                 }
+                UiEvent::ClosePanel(panel) => {
+                    if panel != PanelId::Chat {
+                        if let Some(loc) = self.dock_state.find_tab(&DockTab::Panel(panel)) {
+                            self.dock_state.remove_tab(loc);
+                        }
+                        if panel == PanelId::Sim {
+                            self.panels.sim.on_tab_closed();
+                        }
+                    }
+                }
                 UiEvent::OpenPanelSplit { panel, beside_chat } => {
                     if beside_chat {
                         self.open_tab_beside_chat(DockTab::Panel(panel));

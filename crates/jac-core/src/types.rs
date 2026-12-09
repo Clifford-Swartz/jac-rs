@@ -276,6 +276,7 @@ pub enum UiEvent {
     StreamError(String),
     StreamDone,
     OpenPanel(PanelId),
+    ClosePanel(PanelId),
     OpenPanelSplit {
         panel: PanelId,
         beside_chat: bool,

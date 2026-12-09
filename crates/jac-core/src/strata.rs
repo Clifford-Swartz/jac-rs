@@ -971,22 +971,30 @@ fn probe_llama_server_ready(port: u16) -> bool {
     matches!(http_get_local(port, "/health"), Some((200, _)))
 }
 
-fn probe_llama_reasoning_levels(port: u16) -> Option<Vec<String>> {
-    let (200, body) = http_get_local(port, "/props")? else {
-        return None;
+fn probe_llama_props(port: u16, fallback_vision: bool) -> (Option<Vec<String>>, bool) {
+    let Some((200, body)) = http_get_local(port, "/props") else {
+        return (None, fallback_vision);
     };
-    let v: Value = serde_json::from_str(body.trim()).ok()?;
-    let caps = v.get("chat_template_caps")?;
-    if caps.get("supports_reasoning_effort").and_then(|x| x.as_bool()) == Some(false) {
-        return Some(Vec::new());
-    }
-    let levels = caps
-        .get("reasoning_effort_levels")
-        .and_then(|x| x.as_array())?
-        .iter()
-        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-        .collect::<Vec<_>>();
-    Some(levels)
+    let Ok(v) = serde_json::from_str::<Value>(body.trim()) else {
+        return (None, fallback_vision);
+    };
+    let vision = v
+        .get("modalities")
+        .and_then(|m| m.get("vision"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(fallback_vision);
+    let levels = v.get("chat_template_caps").and_then(|caps| {
+        if caps.get("supports_reasoning_effort").and_then(|x| x.as_bool()) == Some(false) {
+            return Some(Vec::new());
+        }
+        let arr = caps.get("reasoning_effort_levels")?.as_array()?;
+        Some(
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>(),
+        )
+    });
+    (levels, vision)
 }
 
 /// Map JAC's `EffortMode` to a `llama-server` OpenAI-compat `reasoning_effort` value
@@ -1205,6 +1213,7 @@ pub struct StrataHttpRuntime {
     pub model_name: String,
     pub port: u16,
     pub is_gguf: bool,
+    pub supports_vision: bool,
     pub reasoning_effort_levels: Option<Vec<String>>,
     pub last_used: Instant,
 }
@@ -1290,6 +1299,7 @@ impl StrataHttpRuntime {
             model_name,
             port,
             is_gguf: false,
+            supports_vision: true,
             reasoning_effort_levels: None,
             last_used: Instant::now(),
         };
@@ -1441,6 +1451,7 @@ impl StrataHttpRuntime {
         if use_mlock {
             cmd.arg("--mlock");
         }
+        let has_mmproj = find_sibling_mmproj(gguf_path).is_some();
         if let Some(mmproj) = find_sibling_mmproj(gguf_path) {
             cmd.arg("--mmproj").arg(mmproj);
         }
@@ -1466,6 +1477,7 @@ impl StrataHttpRuntime {
             model_name,
             port,
             is_gguf: true,
+            supports_vision: has_mmproj,
             reasoning_effort_levels: None,
             last_used: Instant::now(),
         };
@@ -1496,7 +1508,9 @@ impl StrataHttpRuntime {
             }
             std::thread::sleep(Duration::from_millis(400));
         }
-        rt.reasoning_effort_levels = probe_llama_reasoning_levels(port);
+        let (levels, vision) = probe_llama_props(port, has_mmproj);
+        rt.reasoning_effort_levels = levels;
+        rt.supports_vision = vision;
         rt.last_used = Instant::now();
         Ok(rt)
     }

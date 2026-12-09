@@ -890,6 +890,17 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
             }),
         },
         ToolDecl {
+            name: "jac__ui_close_panel".into(),
+            description: "Close an open JAC panel tab (projects, workflow, models, music, mcp, pcb, schematic, sim, cad, capture, stocks, neuro, zeldovich, vesuvius, setup, settings). Use this instead of desktop screenshot/clicking to close JAC panes.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "panel": { "type": "string" }
+                },
+                "required": ["panel"]
+            }),
+        },
+        ToolDecl {
             name: "jac__ui_open_file".into(),
             description: "Open a file from disk in JAC's VS Code-style code editor tab (or native PDF viewer if .pdf). Defaults to split beside Chat so the user can view/edit while talking.".into(),
             parameters: json!({
@@ -1643,6 +1654,19 @@ async fn execute_tool(
                     false,
                     Vec::new(),
                 )
+            } else {
+                (format!("Unknown panel: {p}"), true, Vec::new())
+            }
+        }
+        "jac__ui_close_panel" => {
+            let p = args.get("panel").and_then(|x| x.as_str()).unwrap_or("");
+            if let Some(pid) = PanelId::from_name(p) {
+                if pid == PanelId::Chat {
+                    ("Cannot close the Chat panel.".into(), true, Vec::new())
+                } else {
+                    emit(tx, wake, UiEvent::ClosePanel(pid));
+                    (format!("Closed panel: {}", pid.label()), false, Vec::new())
+                }
             } else {
                 (format!("Unknown panel: {p}"), true, Vec::new())
             }
@@ -2752,6 +2776,25 @@ fn prune_old_images(messages: &mut [Value], keep_latest: usize) {
     }
 }
 
+/// Strip all `image_url` parts when sending to a text-only local GGUF server
+/// (no `mmproj` vision projector loaded) so llama-server never returns HTTP 500.
+fn strip_images_for_text_only(messages: &[Value]) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    for msg in &mut out {
+        if let Some(parts) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
+            for part in parts.iter_mut() {
+                if is_image_part(part) {
+                    *part = json!({
+                        "type": "text",
+                        "text": "[image omitted: loaded local GGUF has no mmproj vision projector — place mmproj*.gguf next to the model to enable vision]"
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn parse_tool_args_strict(raw: &str) -> std::result::Result<(Value, String), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2939,7 +2982,7 @@ async fn run_turn(
 
         let step_res: Result<()> = if is_strata_http {
             let cfg_path = PathBuf::from(model_id.strip_prefix("local:").unwrap_or(&model_id));
-            let launch_info: Result<(u16, String, bool, Option<Vec<String>>)> = {
+            let launch_info: Result<(u16, String, bool, bool, Option<Vec<String>>)> = {
                 let mut guard = strata_http.lock().await;
                 let mut shut_down_old = false;
                 let existing = match guard.as_mut() {
@@ -2950,6 +2993,7 @@ async fn run_turn(
                                 rt.port,
                                 rt.model_name.clone(),
                                 rt.is_gguf,
+                                rt.supports_vision,
                                 rt.reasoning_effort_levels.clone(),
                             ))
                         } else {
@@ -2983,6 +3027,7 @@ async fn run_turn(
                                         rt.port,
                                         rt.model_name.clone(),
                                         rt.is_gguf,
+                                        rt.supports_vision,
                                         rt.reasoning_effort_levels.clone(),
                                     );
                                     *guard = Some(rt);
@@ -3016,6 +3061,7 @@ async fn run_turn(
                                     rt.port,
                                     rt.model_name.clone(),
                                     rt.is_gguf,
+                                    rt.supports_vision,
                                     rt.reasoning_effort_levels.clone(),
                                 );
                                 *guard = Some(rt);
@@ -3039,7 +3085,7 @@ async fn run_turn(
 
             match launch_info {
                 Err(e) => Err(e),
-                Ok((port, model_name, is_gguf, supported_levels)) => {
+                Ok((port, model_name, is_gguf, supports_vision, supported_levels)) => {
                     let _in_flight = InFlightGuard::enter(&strata_in_flight);
                     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
                     let target = if is_gguf {
@@ -3050,12 +3096,19 @@ async fn run_turn(
                     } else {
                         EffortTarget::Strata(&effort)
                     };
+                    let sanitized;
+                    let send_msgs: &[Value] = if is_gguf && !supports_vision {
+                        sanitized = strip_images_for_text_only(&convo);
+                        &sanitized
+                    } else {
+                        &convo
+                    };
                     let res = stream_openai_compat(
                         &http,
                         &url,
                         None,
                         &model_name,
-                        &convo,
+                        send_msgs,
                         &turn_tools,
                         &abort,
                         &tx,
