@@ -680,12 +680,19 @@ impl ChatState {
                             ui.set_width(m.col_w);
                             ui.set_max_width(m.col_w);
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                            let preview: String = text
-                                .replace('\n', " ")
-                                .trim()
-                                .chars()
-                                .take(88)
-                                .collect();
+                            let cleaned_thought = text.replace('\n', " ");
+                            let trimmed_thought = cleaned_thought.trim();
+                            let preview: String = if trimmed_thought.chars().count() > 84 {
+                                let head: String = trimmed_thought.chars().take(84).collect();
+                                let cut = head
+                                    .rfind(char::is_whitespace)
+                                    .filter(|&i| i >= 48)
+                                    .map(|i| head[..i].trim_end())
+                                    .unwrap_or(head.trim_end());
+                                format!("{cut}…")
+                            } else {
+                                trimmed_thought.to_string()
+                            };
                             let chev = if *expanded { "▾" } else { "▸" };
                             let lbl = if *finished { "Thought" } else { "Thinking" };
                             let btn = egui::Button::new(
@@ -878,35 +885,36 @@ impl ChatState {
                                                     },
                                                 );
                                             });
-                                            const TOOL_RESULT_PREVIEW_CHARS: usize = 2000;
+                                            const TOOL_RESULT_HEAD_CHARS: usize = 900;
+                                            const TOOL_RESULT_TAIL_CHARS: usize = 1600;
                                             let total_chars = res.chars().count();
-                                            let preview: String =
-                                                res.chars().take(TOOL_RESULT_PREVIEW_CHARS).collect();
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(preview)
-                                                        .monospace()
-                                                        .size((m.body_size - 2.5).max(10.5))
-                                                        .color(if matches!(status, ToolStatus::Error) {
-                                                            pal.error
-                                                        } else {
-                                                            pal.dim
-                                                        }),
-                                                )
-                                                .wrap(),
-                                            );
-                                            if total_chars > TOOL_RESULT_PREVIEW_CHARS {
-                                                let omitted = total_chars - TOOL_RESULT_PREVIEW_CHARS;
-                                                ui.add_space(2.0);
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "… ({omitted} chars truncated)"
-                                                    ))
-                                                    .size(10.5)
-                                                    .italics()
-                                                    .color(pal.dim),
-                                                );
-                                            }
+                                            let preview: String = if total_chars > TOOL_RESULT_HEAD_CHARS + TOOL_RESULT_TAIL_CHARS + 64 {
+                                                let h: String = res.chars().take(TOOL_RESULT_HEAD_CHARS).collect();
+                                                let t: String = res.chars().skip(total_chars - TOOL_RESULT_TAIL_CHARS).collect();
+                                                let omitted = total_chars - TOOL_RESULT_HEAD_CHARS - TOOL_RESULT_TAIL_CHARS;
+                                                format!("{h}\n… ({omitted} chars omitted) …\n{t}")
+                                            } else {
+                                                res.clone()
+                                            };
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(format!("tool_res_{item_id}"))
+                                                .max_height(240.0)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&preview)
+                                                                .monospace()
+                                                                .size((m.body_size - 2.5).max(10.5))
+                                                                .color(if matches!(status, ToolStatus::Error) {
+                                                                    pal.error
+                                                                } else {
+                                                                    pal.dim
+                                                                }),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
                                         }
                                     }
                                 });

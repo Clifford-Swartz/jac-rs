@@ -241,14 +241,21 @@ impl ModelsPanel {
                                             .color(pal.fg),
                                     );
                                     ui.add_space(8.0);
+                                    let (runtime_lbl, has_adlx) = {
+                                        let cfg_r = ctx.cfg.read();
+                                        let is_gguf = cfg_r.is_gguf_model(&cfg_r.active_model_id());
+                                        let adlx_ok = !cfg_r.gpu_tune_exe.trim().is_empty()
+                                            && std::path::Path::new(cfg_r.gpu_tune_exe.trim()).is_file();
+                                        (if is_gguf { "Local" } else { "Strata" }, adlx_ok)
+                                    };
                                     let (s_txt, s_col) = if ctx.strata_loaded {
                                         if let Some(tps) = ctx.strata_tok_s {
-                                            (format!("● Strata Loaded · {tps:.1} tok/s"), pal.success)
+                                            (format!("● {runtime_lbl} Loaded · {tps:.1} tok/s"), pal.success)
                                         } else {
-                                            ("● Strata Loaded".to_string(), pal.success)
+                                            (format!("● {runtime_lbl} Loaded"), pal.success)
                                         }
                                     } else {
-                                        ("○ Strata Unloaded".to_string(), pal.dim)
+                                        (format!("○ {runtime_lbl} Unloaded"), pal.dim)
                                     };
                                     egui::Frame::NONE
                                         .fill(s_col.gamma_multiply(0.12).lerp_to_gamma(pal.surface, 0.5))
@@ -263,6 +270,13 @@ impl ModelsPanel {
                                 });
                             });
 
+                            let (runtime_lbl, has_adlx) = {
+                                let cfg_r = ctx.cfg.read();
+                                let is_gguf = cfg_r.is_gguf_model(&cfg_r.active_model_id());
+                                let adlx_ok = !cfg_r.gpu_tune_exe.trim().is_empty()
+                                    && std::path::Path::new(cfg_r.gpu_tune_exe.trim()).is_file();
+                                (if is_gguf { "Local" } else { "Strata" }, adlx_ok)
+                            };
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -280,32 +294,34 @@ impl ModelsPanel {
                                         let _ = ctx.cmd_tx.send(UiCommand::RefreshModels);
                                     }
 
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("⚡ ADLX GPU Tune")
-                                                    .size(12.0)
-                                                    .color(pal.amber),
+                                    if has_adlx {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("⚡ ADLX GPU Tune")
+                                                        .size(12.0)
+                                                        .color(pal.amber),
+                                                )
+                                                .fill(
+                                                    pal.amber
+                                                        .gamma_multiply(0.12)
+                                                        .lerp_to_gamma(pal.surface, 0.55),
+                                                )
+                                                .stroke(Stroke::new(1.0, pal.amber.gamma_multiply(0.45)))
+                                                .corner_radius(CornerRadius::same(7)),
                                             )
-                                            .fill(
-                                                pal.amber
-                                                    .gamma_multiply(0.12)
-                                                    .lerp_to_gamma(pal.surface, 0.55),
-                                            )
-                                            .stroke(Stroke::new(1.0, pal.amber.gamma_multiply(0.45)))
-                                            .corner_radius(CornerRadius::same(7)),
-                                        )
-                                        .on_hover_text("Apply configured ADLX GPU tuning profile")
-                                        .clicked()
-                                    {
-                                        let _ = ctx.cmd_tx.send(UiCommand::RunGpuTune);
+                                            .on_hover_text("Apply configured ADLX GPU tuning profile")
+                                            .clicked()
+                                        {
+                                            let _ = ctx.cmd_tx.send(UiCommand::RunGpuTune);
+                                        }
                                     }
 
                                     if ctx.strata_loaded {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("■ Unload Strata")
+                                                    RichText::new(format!("■ Unload {runtime_lbl}"))
                                                         .size(12.0)
                                                         .color(pal.error),
                                                 )
@@ -327,7 +343,7 @@ impl ModelsPanel {
                                     } else if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("▶ Load Strata")
+                                                RichText::new(format!("▶ Load {runtime_lbl}"))
                                                     .size(12.0)
                                                     .strong()
                                                     .color(Color32::WHITE),

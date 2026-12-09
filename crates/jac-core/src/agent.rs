@@ -1084,10 +1084,13 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
         },
         ToolDecl {
             name: "jac__run_shell".into(),
-            description: "Run a PowerShell command in the active workspace directory.".into(),
+            description: "Run a shell command (PowerShell on Windows, zsh/sh on macOS/Linux) in the active workspace directory. Optionally set timeout_sec (default 60, max 300).".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "command": { "type": "string" } },
+                "properties": {
+                    "command": { "type": "string" },
+                    "timeout_sec": { "type": "integer", "description": "Optional timeout in seconds (default 60, clamped 5..300)." }
+                },
                 "required": ["command"]
             }),
         },
@@ -1214,11 +1217,22 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
         },
         ToolDecl {
             name: "jac__pcb_kicad_drc".into(),
-            description: "Export the board to .kicad_pcb and run real local KiCad CLI DRC (--refill-zones), returning exact error/warning/unconnected counts and violation details.".into(),
+            description: "Export the board to .kicad_pcb and run real local KiCad CLI DRC, returning exact error/warning/unconnected counts and violation details.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Optional output .kicad_pcb path." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_view_3d".into(),
+            description: "Toggle JAC's interactive 3D PCB board viewport on/off and optionally pick a camera angle (iso, top, bottom, edge).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "description": "True for 3D board view, false for 2D copper editor (default true)." },
+                    "side": { "type": "string", "enum": ["iso", "top", "bottom", "edge"], "description": "Camera preset (default iso)." }
                 }
             }),
         },
@@ -2294,11 +2308,19 @@ async fn execute_tool(
         }
         "jac__run_shell" => {
             let cmd_str = args.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let timeout_sec = args
+                .get("timeout_sec")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(60)
+                .clamp(5, 300);
             let dir = cwd.to_string();
             #[cfg(windows)]
             let mut cmd = {
+                let wrapped = format!(
+                    "$ErrorActionPreference = 'Continue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {cmd_str}"
+                );
                 let mut c = tokio::process::Command::new("powershell.exe");
-                c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd_str]);
+                c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &wrapped]);
                 c.creation_flags(0x08000000);
                 c
             };
@@ -2320,9 +2342,24 @@ async fn execute_tool(
             match cmd.spawn() {
                 Err(e) => (format!("Shell error: {e}"), true, Vec::new()),
                 Ok(mut child) => {
-                    if let Some(pid) = child.id() {
+                    let child_pid = child.id();
+                    if let Some(pid) = child_pid {
                         crate::job::assign_to_global_job(pid);
                     }
+                    let kill_tree = |pid_opt: Option<u32>| {
+                        #[cfg(windows)]
+                        if let Some(pid) = pid_opt {
+                            use std::os::windows::process::CommandExt;
+                            let _ = std::process::Command::new("taskkill")
+                                .args(["/F", "/T", "/PID", &pid.to_string()])
+                                .creation_flags(0x08000000)
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                        }
+                        #[cfg(not(windows))]
+                        let _ = pid_opt;
+                    };
                     let stdout_pipe = child.stdout.take();
                     let stderr_pipe = child.stderr.take();
                     let read_stdout = tokio::spawn(async move {
@@ -2344,14 +2381,16 @@ async fn execute_tool(
                     let wait_res = tokio::select! {
                         biased;
                         _ = wait_abort(abort) => {
+                            kill_tree(child_pid);
                             let _ = child.kill().await;
                             let _ = child.wait().await;
                             Err("Command aborted by user".to_string())
                         }
-                        _ = tokio::time::sleep(Duration::from_secs(120)) => {
+                        _ = tokio::time::sleep(Duration::from_secs(timeout_sec)) => {
+                            kill_tree(child_pid);
                             let _ = child.kill().await;
                             let _ = child.wait().await;
-                            Err("Shell command timed out after 120s".to_string())
+                            Err(format!("Shell command timed out after {timeout_sec}s"))
                         }
                         st = child.wait() => {
                             st.map_err(|e| format!("Shell wait error: {e}"))
@@ -2369,10 +2408,12 @@ async fn execute_tool(
                             let mut out = String::from_utf8_lossy(&stdout_bytes).to_string();
                             let err = String::from_utf8_lossy(&stderr_bytes);
                             if !err.trim().is_empty() {
-                                out.push_str("\n[stderr]\n");
+                                if !out.is_empty() {
+                                    out.push_str("\n[stderr]\n");
+                                }
                                 out.push_str(&err);
                             }
-                            let mut clipped: String = out.chars().take(16000).collect();
+                            let mut clipped = clip_head_tail(&out, 3_000, 9_000);
                             if clipped.trim().is_empty() {
                                 clipped = format!(
                                     "(command exited with code {} and produced no output)",
@@ -2516,6 +2557,31 @@ async fn execute_tool(
                 Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
                 Err(e) => (format!("run_erc failed: {e}"), true, Vec::new()),
             }
+        }
+        "jac__pcb_view_3d" => {
+            let enabled = args.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+            let side = args
+                .get("side")
+                .and_then(|x| x.as_str())
+                .unwrap_or("iso")
+                .to_string();
+            emit(
+                tx,
+                wake,
+                UiEvent::PcbView3d {
+                    enabled,
+                    side: side.clone(),
+                },
+            );
+            (
+                if enabled {
+                    format!("Switched PCB panel to 3D view ({side}).")
+                } else {
+                    "Switched PCB panel back to 2D copper view.".into()
+                },
+                false,
+                Vec::new(),
+            )
         }
         "jac__pcb_kicad_drc" => {
             match call_pcb_rpc(http, "run_kicad_drc", args).await {
@@ -2754,6 +2820,17 @@ fn cap_tool_output(s: String, max_chars: usize) -> String {
 fn is_image_part(part: &Value) -> bool {
     let pt = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
     matches!(pt, "image_url" | "image" | "input_image")
+}
+
+fn clip_head_tail(s: &str, head_chars: usize, tail_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= head_chars + tail_chars + 64 {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(head_chars).collect();
+    let tail: String = s.chars().skip(total - tail_chars).collect();
+    let omitted = total - head_chars - tail_chars;
+    format!("{head}\n\n... [{omitted} chars omitted — showing head + tail] ...\n\n{tail}")
 }
 
 fn prune_old_images(messages: &mut [Value], keep_latest: usize) {
@@ -3666,12 +3743,16 @@ async fn stream_openai_compat(
     let mut in_think = false;
     let mut first_tok_t: Option<std::time::Instant> = None;
     let mut delta_chunks: usize = 0;
+    let mut server_tok_s: Option<f32> = None;
+    let mut completion_tokens: Option<u64> = None;
     let mut aborted = false;
 
     let process_line = |line: &str,
                             in_think: &mut bool,
                             first_tok_t: &mut Option<std::time::Instant>,
                             delta_chunks: &mut usize,
+                            server_tok_s: &mut Option<f32>,
+                            completion_tokens: &mut Option<u64>,
                             out_thinking: &mut String,
                             out_text: &mut String,
                             partial_calls: &mut std::collections::BTreeMap<usize, (String, String, String)>,
@@ -3702,6 +3783,24 @@ async fn stream_openai_compat(
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             return Ok(());
         };
+        if let Some(tps) = v
+            .get("timings")
+            .and_then(|t| t.get("predicted_per_second"))
+            .and_then(|x| x.as_f64())
+        {
+            if tps > 0.1 {
+                *server_tok_s = Some(tps as f32);
+            }
+        }
+        if let Some(ct) = v
+            .get("usage")
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(|x| x.as_u64())
+        {
+            if ct > 0 {
+                *completion_tokens = Some(ct);
+            }
+        }
         if let Some(err) = v.get("error") {
             let msg = err
                 .get("message")
@@ -3825,6 +3924,8 @@ async fn stream_openai_compat(
                 &mut in_think,
                 &mut first_tok_t,
                 &mut delta_chunks,
+                &mut server_tok_s,
+                &mut completion_tokens,
                 out_thinking,
                 out_text,
                 &mut partial_calls,
@@ -3841,6 +3942,8 @@ async fn stream_openai_compat(
                 &mut in_think,
                 &mut first_tok_t,
                 &mut delta_chunks,
+                &mut server_tok_s,
+                &mut completion_tokens,
                 out_thinking,
                 out_text,
                 &mut partial_calls,
@@ -3872,13 +3975,15 @@ async fn stream_openai_compat(
     };
     if let (Some(active_eff), Some(t0)) = (local_effort_label, first_tok_t) {
         let secs = t0.elapsed().as_secs_f32().max(0.02);
+        let tok_count = completion_tokens.map(|n| n as f32).unwrap_or(delta_chunks as f32);
+        let tps = server_tok_s.unwrap_or_else(|| tok_count / secs);
         emit(
             tx,
             wake,
             UiEvent::StrataState {
                 loaded: true,
                 active_effort: Some(active_eff),
-                tok_s: Some(delta_chunks as f32 / secs),
+                tok_s: Some(tps),
             },
         );
     }

@@ -57,6 +57,7 @@ enum RemoteCmd {
     SimToPcb,
     FocusWindow,
     Quit,
+    Restart(Option<PathBuf>),
     CrossProbe(String),
     PcbSync,
     PcbKicadDrc,
@@ -219,6 +220,12 @@ fn spawn_control_server(
                             "sim_to_pcb" => Some(RemoteCmd::SimToPcb),
                             "focus_window" => Some(RemoteCmd::FocusWindow),
                             "quit" => Some(RemoteCmd::Quit),
+                            "restart" => Some(RemoteCmd::Restart(
+                                v.get("path")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(PathBuf::from),
+                            )),
                             "cross_probe" => v
                                 .get("refdes")
                                 .and_then(|x| x.as_str())
@@ -284,7 +291,7 @@ fn spawn_control_server(
                 ("404 Not Found", serde_json::json!({"ok": false, "error": "not found"}).to_string())
             };
             let hdr = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 resp_json.len()
             );
             let _ = stream.write_all(hdr.as_bytes());
@@ -1125,6 +1132,49 @@ impl JacApp {
                 RemoteCmd::Quit => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
+                RemoteCmd::Restart(opt_path) => {
+                    let target_exe = opt_path
+                        .filter(|p| p.is_file())
+                        .or_else(|| {
+                            let cur = std::env::current_exe().ok()?;
+                            let bin_name = if cfg!(windows) { "jac-rs.exe" } else { "jac-rs" };
+                            let sibling = cur.parent()?.join(bin_name);
+                            if sibling.is_file() {
+                                Some(sibling)
+                            } else {
+                                Some(cur)
+                            }
+                        });
+                    if let Some(exe) = target_exe {
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            let escaped = exe.display().to_string().replace('\'', "''");
+                            let ps = format!(
+                                "Start-Sleep -Milliseconds 700; Start-Process -FilePath '{escaped}'"
+                            );
+                            let _ = std::process::Command::new("powershell.exe")
+                                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                                .creation_flags(0x08000000 | 0x00000200)
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let escaped = exe.display().to_string().replace('\'', "'\\''");
+                            let sh = format!("sleep 0.7 && '{escaped}' >/dev/null 2>&1 &");
+                            let _ = std::process::Command::new("/bin/sh")
+                                .args(["-c", &sh])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .spawn();
+                        }
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
                 RemoteCmd::CrossProbe(refdes) => {
                     self.cross_probe_ref = Some(refdes.clone());
                     self.show_toast(format!("Cross-probed {refdes}"));
@@ -1577,6 +1627,10 @@ impl JacApp {
                     self.panels.pcb.trigger_sync(ctx.clone());
                     self.panels.schematic.trigger_sync(ctx.clone());
                 }
+                UiEvent::PcbView3d { enabled, side } => {
+                    self.open_tab_beside_chat(DockTab::Panel(PanelId::Pcb));
+                    self.panels.pcb.set_view_3d(ctx.clone(), enabled, &side);
+                }
                 UiEvent::Toast(msg) => {
                     self.show_toast(msg);
                 }
@@ -1853,9 +1907,11 @@ impl JacApp {
                     right_cursor_x -= pill_w + 8.0;
                 }
                 if self.chat.strata_loaded {
+                    let is_gguf = self.chat.active_model_id.to_lowercase().ends_with(".gguf");
+                    let rt_name = if is_gguf { "Local" } else { "Strata" };
                     let lbl = match self.chat.strata_tok_s {
-                        Some(t) if t > 0.1 => format!("Strata · {:.0} tok/s", t),
-                        _ => "Strata live".into(),
+                        Some(t) if t > 0.1 => format!("{rt_name} · {:.0} tok/s", t),
+                        _ => format!("{rt_name} live"),
                     };
                     let g = ui.painter().layout_no_wrap(lbl, FontId::proportional(10.5), pal.success);
                     let rx = right_cursor_x - g.size().x - 4.0;
@@ -2376,7 +2432,8 @@ impl eframe::App for JacApp {
         let active_tab: Option<DockTab> = self
             .dock_state
             .find_active_focused()
-            .map(|(_, t)| t.clone());
+            .map(|(_, t)| t.clone())
+            .or_else(|| self.dock_state.iter_all_tabs().next().map(|(_, t)| t.clone()));
         let active_panel: Option<PanelId> = match &active_tab {
             Some(DockTab::Panel(p)) => Some(*p),
             _ => None,
@@ -2592,6 +2649,9 @@ impl eframe::App for JacApp {
                         }
                     }
                 }
+            } else {
+                // Keep repainting briefly until wgpu delivers the Event::Screenshot frame
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
 

@@ -298,6 +298,10 @@ pub enum UiEvent {
     },
     SetCodeScheme(String),
     PcbUpdated,
+    PcbView3d {
+        enabled: bool,
+        side: String,
+    },
     Toast(String),
     McpStatusUpdated(Vec<McpServerStatus>),
     ConversationRestored(Vec<TimelineItem>),

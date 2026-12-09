@@ -1161,12 +1161,17 @@ pub fn discover_local_gguf_models(cfg: &JacConfig) -> Vec<LocalGgufSpec> {
                 .next()
                 .unwrap_or(fname)
                 .to_string();
-            let label = if has_vision {
-                format!("{clean_name} · Metal + Vision")
-            } else if cfg!(target_os = "macos") {
-                format!("{clean_name} · Metal")
+            let backend_tag = if cfg!(target_os = "macos") {
+                "Metal"
+            } else if cfg!(windows) {
+                "CUDA"
             } else {
-                clean_name
+                "Local"
+            };
+            let label = if has_vision {
+                format!("{clean_name} · {backend_tag} + Vision")
+            } else {
+                format!("{clean_name} · {backend_tag}")
             };
             out.push(LocalGgufSpec {
                 path: p.to_path_buf(),

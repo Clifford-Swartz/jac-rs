@@ -2397,7 +2397,7 @@ impl PcbPanel {
                                 .fill(pal.surface)
                                 .corner_radius(CornerRadius::same(5)),
                         )
-                        .on_hover_text("Run local KiCad CLI DRC (--refill-zones)")
+                        .on_hover_text("Run local KiCad CLI DRC")
                         .clicked()
                     {
                         self.run_kicad_drc_server(ui.ctx().clone());
@@ -2665,8 +2665,6 @@ impl PcbPanel {
                                 ui.close_menu();
                             }
                         });
-
-                        ui.label(RichText::new(&self.status_msg).size(10.5).color(pal.dim));
                     });
                 });
             });
@@ -3822,15 +3820,28 @@ impl PcbPanel {
                 self.zoom / 8.0
             )
         } else {
-            format!(
-                "{}  |  {:.0}×{:.0} mm  |  {} comps, {} tracks, {} vias",
-                self.board.name,
-                self.board.width_mm,
-                self.board.height_mm,
-                self.board.components.len(),
-                self.board.tracks.len(),
-                self.board.vias.len()
-            )
+            if self.status_msg.trim().is_empty() {
+                format!(
+                    "{}  |  {:.0}×{:.0} mm  |  {} comps, {} tracks, {} vias",
+                    self.board.name,
+                    self.board.width_mm,
+                    self.board.height_mm,
+                    self.board.components.len(),
+                    self.board.tracks.len(),
+                    self.board.vias.len()
+                )
+            } else {
+                format!(
+                    "{}  |  {:.0}×{:.0} mm  |  {} comps, {} tracks, {} vias  |  {}",
+                    self.board.name,
+                    self.board.width_mm,
+                    self.board.height_mm,
+                    self.board.components.len(),
+                    self.board.tracks.len(),
+                    self.board.vias.len(),
+                    self.status_msg
+                )
+            }
         };
         let hud_rect = Rect::from_min_size(
             Pos2::new(rect.min.x + 10.0, rect.max.y - 26.0),
