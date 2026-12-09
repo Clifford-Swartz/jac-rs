@@ -1,0 +1,22 @@
+[package]
+name = "jac-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jac-core = { path = "../jac-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+egui.workspace = true
+egui_dock.workspace = true
+egui_extras.workspace = true
+syntect.workspace = true
+pulldown-cmark.workspace = true
+image.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+rfd.workspace = true
+open.workspace = true

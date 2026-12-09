@@ -1,0 +1,3849 @@
+use crate::config::{jac_home_dir, system_prompt_for, JacConfig};
+use crate::mcp::McpManager;
+use crate::storage;
+use crate::strata::{
+    discover_local_gguf_models, discover_strata_http_configs, normalize_path_key, StrataDelta,
+    StrataHttpRuntime, StrataRuntime,
+};
+use crate::types::{
+    EffortMode, ModelEntry, PanelId, PermissionMode, TimelineItem, TimelineKind, ToolDecl,
+    UiCommand, UiEvent,
+};
+use crate::win_native;
+use anyhow::{anyhow, Result};
+use crossbeam_channel::{Receiver, Sender};
+use futures_util::StreamExt;
+use parking_lot::RwLock;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
+
+const MAX_TOOL_OUTPUT_CHARS: usize = 24_000;
+const MAX_READ_FILE_BYTES: u64 = 256 * 1024;
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn wait_abort(abort: &AtomicBool) {
+    while !abort.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn rebuild_history_from_timeline(cfg: &JacConfig, cwd: &str, items: &[TimelineItem]) -> Vec<Value> {
+    let mut hist = vec![json!({ "role": "system", "content": system_prompt_for(cfg, cwd) })];
+    for it in items {
+        match &it.kind {
+            TimelineKind::User { text, .. } => {
+                hist.push(json!({ "role": "user", "content": text }));
+            }
+            TimelineKind::Assistant { text } => {
+                hist.push(json!({ "role": "assistant", "content": text }));
+            }
+            TimelineKind::Tool {
+                tool_use_id,
+                name,
+                args_json,
+                result,
+                ..
+            } => {
+                let normalized_args = match parse_tool_args_strict(args_json) {
+                    Ok((_, canon)) => canon,
+                    Err(_) => "{}".to_string(),
+                };
+                hist.push(json!({
+                    "role": "assistant",
+                    "content": Value::Null,
+                    "tool_calls": [{
+                        "id": tool_use_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": normalized_args
+                        }
+                    }]
+                }));
+                hist.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tool_use_id,
+                    "name": name,
+                    "content": result.clone().unwrap_or_default()
+                }));
+            }
+            TimelineKind::Thinking { .. } | TimelineKind::Error { .. } => {}
+        }
+    }
+    if hist
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("tool")
+    {
+        hist.push(json!({ "role": "assistant", "content": "[Restored prior tool output]" }));
+    }
+    hist
+}
+
+pub struct JacEngineHandle {
+    pub cmd_tx: Sender<UiCommand>,
+    pub evt_rx: Receiver<UiEvent>,
+    pub config: Arc<RwLock<JacConfig>>,
+}
+
+pub fn spawn_engine(on_event_wake: impl Fn() + Send + Sync + 'static) -> JacEngineHandle {
+    let config = Arc::new(RwLock::new(JacConfig::load()));
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<UiCommand>();
+    let (evt_tx, evt_rx) = crossbeam_channel::unbounded::<UiEvent>();
+    let wake = Arc::new(on_event_wake);
+
+    let cfg_clone = config.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(engine_main(cfg_clone, cmd_rx, evt_tx, wake));
+    });
+
+    JacEngineHandle {
+        cmd_tx,
+        evt_rx,
+        config,
+    }
+}
+
+fn emit(tx: &Sender<UiEvent>, wake: &Arc<dyn Fn() + Send + Sync>, ev: UiEvent) {
+    let _ = tx.send(ev);
+    wake();
+}
+
+async fn engine_main(
+    config: Arc<RwLock<JacConfig>>,
+    cmd_rx: Receiver<UiCommand>,
+    evt_tx: Sender<UiEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let strata: Arc<AsyncMutex<Option<StrataRuntime>>> = Arc::new(AsyncMutex::new(None));
+    let strata_http: Arc<AsyncMutex<Option<StrataHttpRuntime>>> = Arc::new(AsyncMutex::new(None));
+    let strata_in_flight = Arc::new(AtomicUsize::new(0));
+    let mcp = Arc::new(McpManager::new());
+    let history: Arc<AsyncMutex<Vec<Value>>> = Arc::new(AsyncMutex::new(Vec::new()));
+    let turn_lock: Arc<AsyncMutex<()>> = Arc::new(AsyncMutex::new(()));
+    let turn_gen = Arc::new(AtomicU64::new(0));
+    let mut active_abort: Option<Arc<AtomicBool>> = None;
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(120))
+        .build()
+        .unwrap_or_default();
+
+    // Initial discovery: models, credits, MCP servers (spawned so cmd_rx pump starts immediately)
+    {
+        let cfg = config.read().clone();
+        let http_bg = http.clone();
+        let strata_bg = strata.clone();
+        let strata_http_bg = strata_http.clone();
+        let tx_bg = evt_tx.clone();
+        let wake_bg = wake.clone();
+        let cfg_m = cfg.clone();
+        tokio::spawn(async move {
+            refresh_models(&http_bg, &cfg_m, &strata_bg, &strata_http_bg, &tx_bg, &wake_bg).await;
+            refresh_credits(&http_bg, &cfg_m, &tx_bg, &wake_bg).await;
+        });
+        let mcp_bg = mcp.clone();
+        let tx_bg2 = evt_tx.clone();
+        let wake_bg2 = wake.clone();
+        let servers = cfg.mcp_servers.clone();
+        tokio::spawn(async move {
+            let st = mcp_bg.reload(&servers).await;
+            emit(&tx_bg2, &wake_bg2, UiEvent::McpStatusUpdated(st));
+        });
+    }
+
+    // Background idle Strata auto-unload & ComfyUI VRAM handoff watcher (every 5s)
+    {
+        let strata_w = strata.clone();
+        let strata_http_w = strata_http.clone();
+        let in_flight_w = strata_in_flight.clone();
+        let cfg_w = config.clone();
+        let http_w = http.clone();
+        let tx_w = evt_tx.clone();
+        let wake_w = wake.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let (idle_sec, handoff, comfy_url) = {
+                    let c = cfg_w.read();
+                    (c.strata_idle_unload_sec, c.comfy_vram_handoff, c.comfy_url.clone())
+                };
+                let comfy_busy = if handoff && !comfy_url.is_empty() {
+                    check_comfy_busy(&http_w, &comfy_url).await
+                } else {
+                    false
+                };
+                let mut unloaded = false;
+                // Never kill native Strata mid-generation (try_lock skips while generate holds it)
+                if let Ok(mut guard) = strata_w.try_lock() {
+                    if let Some(ref mut rt) = *guard {
+                        let idle_too_long = idle_sec > 0 && rt.last_used.elapsed().as_secs() >= idle_sec;
+                        if idle_too_long || comfy_busy {
+                            rt.shutdown();
+                            *guard = None;
+                            unloaded = true;
+                        }
+                    }
+                }
+                // Never kill Strata HTTP mid-stream!
+                if in_flight_w.load(Ordering::Acquire) == 0 {
+                    if let Ok(mut guard) = strata_http_w.try_lock() {
+                        if let Some(ref mut rt) = *guard {
+                            let idle_too_long = idle_sec > 0 && rt.last_used.elapsed().as_secs() >= idle_sec;
+                            if (idle_too_long || comfy_busy) && in_flight_w.load(Ordering::Acquire) == 0 {
+                                rt.shutdown();
+                                *guard = None;
+                                unloaded = true;
+                            }
+                        }
+                    }
+                }
+                if unloaded {
+                    emit(
+                        &tx_w,
+                        &wake_w,
+                        UiEvent::StrataState {
+                            loaded: false,
+                            active_effort: None,
+                            tok_s: None,
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    // Main command pump — never block on slow network/process I/O so AbortStream is always instant.
+    loop {
+        let cmd = match tokio::task::spawn_blocking({
+            let rx = cmd_rx.clone();
+            move || rx.recv()
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            _ => break,
+        };
+
+        match cmd {
+            UiCommand::AbortStream => {
+                if let Some(ref ab) = active_abort {
+                    ab.store(true, Ordering::SeqCst);
+                }
+            }
+            UiCommand::NewConversation => {
+                turn_gen.fetch_add(1, Ordering::AcqRel);
+                if let Some(ref ab) = active_abort {
+                    ab.store(true, Ordering::SeqCst);
+                }
+                let hist_c = history.clone();
+                tokio::spawn(async move {
+                    hist_c.lock().await.clear();
+                });
+            }
+            UiCommand::SetModel(m) => {
+                {
+                    let mut c = config.write();
+                    c.last_model = m.clone();
+                    c.default_model = m;
+                    let _ = c.save();
+                }
+                let cfg = config.read().clone();
+                let http_c = http.clone();
+                let strata_c = strata.clone();
+                let strata_http_c = strata_http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    refresh_models(&http_c, &cfg, &strata_c, &strata_http_c, &tx_c, &wake_c).await;
+                });
+            }
+            UiCommand::RefreshModels => {
+                let cfg = config.read().clone();
+                let http_c = http.clone();
+                let strata_c = strata.clone();
+                let strata_http_c = strata_http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    refresh_models(&http_c, &cfg, &strata_c, &strata_http_c, &tx_c, &wake_c).await;
+                });
+            }
+            UiCommand::RefreshCredits => {
+                let cfg = config.read().clone();
+                let http_c = http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    refresh_credits(&http_c, &cfg, &tx_c, &wake_c).await;
+                });
+            }
+            UiCommand::SaveConfig(new_cfg) => {
+                let _ = new_cfg.save();
+                *config.write() = *new_cfg;
+                let cfg = config.read().clone();
+                let http_c = http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    refresh_credits(&http_c, &cfg, &tx_c, &wake_c).await;
+                });
+            }
+            UiCommand::ReloadMcp => {
+                let servers = config.read().mcp_servers.clone();
+                let mcp_c = mcp.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    let st = mcp_c.reload(&servers).await;
+                    emit(&tx_c, &wake_c, UiEvent::McpStatusUpdated(st));
+                });
+            }
+            UiCommand::LoadStrata => {
+                let cfg = config.read().clone();
+                let active_id = cfg.active_model_id();
+                let strata_c = strata.clone();
+                let strata_http_c = strata_http.clone();
+                let http_c = http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    if cfg.is_strata_http_model(&active_id) {
+                        let cfg_path = PathBuf::from(active_id.strip_prefix("local:").unwrap_or(&active_id));
+                        let mut g = strata_http_c.lock().await;
+                        let mut shut_down_old = false;
+                        let need_launch = match g.as_mut() {
+                            Some(rt) => {
+                                if rt.is_alive() && rt.matches_config(&cfg_path) {
+                                    false
+                                } else {
+                                    rt.shutdown();
+                                    *g = None;
+                                    shut_down_old = true;
+                                    true
+                                }
+                            }
+                            None => true,
+                        };
+                        if need_launch {
+                            if cfg.comfy_vram_handoff {
+                                if let Err(e) = free_comfy_vram(&http_c, &cfg.comfy_url).await {
+                                    emit(&tx_c, &wake_c, UiEvent::Toast(format!("Strata load blocked: {e}")));
+                                    return;
+                                }
+                            }
+                            if let Some(mut old) = strata_c.lock().await.take() {
+                                old.shutdown();
+                            }
+                            if shut_down_old {
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            }
+                            match tokio::task::spawn_blocking(move || StrataHttpRuntime::launch(&cfg_path, &cfg)).await {
+                                Ok(Ok(rt)) => {
+                                    *g = Some(rt);
+                                    emit(&tx_c, &wake_c, UiEvent::StrataState { loaded: true, active_effort: None, tok_s: None });
+                                }
+                                Ok(Err(e)) => emit(&tx_c, &wake_c, UiEvent::Toast(format!("Strata q4_lite load failed: {e}"))),
+                                Err(e) => emit(&tx_c, &wake_c, UiEvent::Toast(format!("Strata q4_lite task failed: {e}"))),
+                            }
+                        }
+                    } else {
+                        let mut g = strata_c.lock().await;
+                        let need_launch = match g.as_mut() {
+                            Some(rt) => !rt.is_alive(),
+                            None => true,
+                        };
+                        if need_launch {
+                            if cfg.comfy_vram_handoff {
+                                if let Err(e) = free_comfy_vram(&http_c, &cfg.comfy_url).await {
+                                    emit(&tx_c, &wake_c, UiEvent::Toast(format!("Strata load blocked: {e}")));
+                                    return;
+                                }
+                            }
+                            if let Some(mut old) = strata_http_c.lock().await.take() {
+                                old.shutdown();
+                            }
+                            *g = None;
+                            match tokio::task::spawn_blocking(move || StrataRuntime::launch(&cfg)).await {
+                                Ok(Ok(rt)) => {
+                                    *g = Some(rt);
+                                    emit(&tx_c, &wake_c, UiEvent::StrataState { loaded: true, active_effort: None, tok_s: None });
+                                }
+                                Ok(Err(e)) => emit(&tx_c, &wake_c, UiEvent::Toast(format!("Strata load failed: {e}"))),
+                                Err(e) => emit(&tx_c, &wake_c, UiEvent::Toast(format!("Strata task failed: {e}"))),
+                            }
+                        }
+                    }
+                });
+            }
+            UiCommand::UnloadStrata => {
+                let strata_c = strata.clone();
+                let strata_http_c = strata_http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    let s1 = strata_c.lock().await.take();
+                    let s2 = strata_http_c.lock().await.take();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(mut rt) = s1 {
+                            rt.shutdown();
+                        }
+                        if let Some(mut rt) = s2 {
+                            rt.shutdown();
+                        }
+                    })
+                    .await;
+                    emit(
+                        &tx_c,
+                        &wake_c,
+                        UiEvent::StrataState {
+                            loaded: false,
+                            active_effort: None,
+                            tok_s: None,
+                        },
+                    );
+                });
+            }
+            UiCommand::LoadConversation(id) => {
+                turn_gen.fetch_add(1, Ordering::AcqRel);
+                if let Some(ref ab) = active_abort {
+                    ab.store(true, Ordering::SeqCst);
+                }
+                let cfg = config.read().clone();
+                let hist_c = history.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    let items = tokio::task::spawn_blocking(move || storage::load_conversation(&id))
+                        .await
+                        .unwrap_or_default();
+                    let cwd = if cfg.last_cwd.trim().is_empty() {
+                        std::env::current_dir()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|_| ".".into())
+                    } else {
+                        cfg.last_cwd.clone()
+                    };
+                    let rebuilt = rebuild_history_from_timeline(&cfg, &cwd, &items);
+                    *hist_c.lock().await = rebuilt;
+                    emit(&tx_c, &wake_c, UiEvent::ConversationRestored(items));
+                });
+            }
+            UiCommand::DeleteConversation(id) => {
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || storage::delete_conversation(&id)).await;
+                });
+            }
+            UiCommand::SaveConversation { id, workspace, items } => {
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        storage::save_conversation(&id, &workspace, &items)
+                    })
+                    .await;
+                });
+            }
+            UiCommand::RunGpuTune => {
+                let cfg = config.read().clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        win_native::run_gpu_auto_tune(&cfg.gpu_tune_exe, &cfg.gpu_tune_args)
+                    })
+                    .await
+                    .unwrap_or_else(|e| format!("GPU tune task error: {e}"));
+                    emit(&tx_c, &wake_c, UiEvent::Toast(res));
+                });
+            }
+            UiCommand::SendPrompt {
+                prompt,
+                images,
+                cwd,
+                model_id,
+                effort,
+                permission,
+                open_panels,
+            } => {
+                // Cancel any prior in-flight turn cleanly before launching the new turn
+                if let Some(ref prev_ab) = active_abort {
+                    prev_ab.store(true, Ordering::SeqCst);
+                }
+                let my_gen = turn_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let my_abort = Arc::new(AtomicBool::new(false));
+                active_abort = Some(my_abort.clone());
+
+                let cfg = config.read().clone();
+                let strata_c = strata.clone();
+                let strata_http_c = strata_http.clone();
+                let in_flight_c = strata_in_flight.clone();
+                let mcp_c = mcp.clone();
+                let hist_c = history.clone();
+                let turn_lock_c = turn_lock.clone();
+                let turn_gen_c = turn_gen.clone();
+                let http_c = http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+
+                tokio::spawn(async move {
+                    let _turn_guard = turn_lock_c.lock().await;
+                    if turn_gen_c.load(Ordering::Acquire) != my_gen || my_abort.load(Ordering::Acquire) {
+                        return;
+                    }
+                    run_turn(
+                        cfg,
+                        strata_c,
+                        strata_http_c,
+                        in_flight_c,
+                        mcp_c,
+                        hist_c,
+                        my_abort,
+                        turn_gen_c,
+                        my_gen,
+                        http_c,
+                        tx_c,
+                        wake_c,
+                        prompt,
+                        images,
+                        cwd,
+                        model_id,
+                        effort,
+                        permission,
+                        open_panels,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+    if let Some(mut rt) = strata.lock().await.take() {
+        rt.shutdown();
+    };
+    if let Some(mut rt) = strata_http.lock().await.take() {
+        rt.shutdown();
+    };
+}
+
+async fn check_comfy_busy(http: &reqwest::Client, url: &str) -> bool {
+    let u = format!("{}/queue", url.trim_end_matches('/'));
+    if let Ok(resp) = http.get(&u).timeout(Duration::from_secs(2)).send().await {
+        if let Ok(v) = resp.json::<Value>().await {
+            let running = v.get("queue_running").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+            let pending = v.get("queue_pending").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+            return running + pending > 0;
+        }
+    }
+    false
+}
+
+async fn free_comfy_vram(http: &reqwest::Client, url: &str) -> Result<()> {
+    if url.trim().is_empty() {
+        return Ok(());
+    }
+    if check_comfy_busy(http, url).await {
+        return Err(anyhow!(
+            "ComfyUI is actively rendering/queued at {url} — refusing to launch Strata to avoid VRAM OOM collision"
+        ));
+    }
+    let u = format!("{}/free", url.trim_end_matches('/'));
+    if let Ok(resp) = http
+        .post(&u)
+        .json(&json!({ "unload_models": true, "free_memory": true }))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    }
+    Ok(())
+}
+
+async fn refresh_credits(
+    http: &reqwest::Client,
+    cfg: &JacConfig,
+    tx: &Sender<UiEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) {
+    if cfg.openrouter_api_key.trim().is_empty() {
+        return;
+    }
+    if let Ok(resp) = http
+        .get("https://openrouter.ai/api/v1/credits")
+        .bearer_auth(cfg.openrouter_api_key.trim())
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if let Ok(v) = resp.json::<Value>().await {
+            if let Some(d) = v.get("data") {
+                let total = d.get("total_credits").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let used = d.get("total_usage").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                emit(
+                    tx,
+                    wake,
+                    UiEvent::OpenRouterCredits {
+                        remaining: (total - used).max(0.0),
+                        used,
+                        total,
+                    },
+                );
+            }
+        }
+    }
+}
+
+async fn refresh_models(
+    http: &reqwest::Client,
+    cfg: &JacConfig,
+    strata: &Arc<AsyncMutex<Option<StrataRuntime>>>,
+    strata_http: &Arc<AsyncMutex<Option<StrataHttpRuntime>>>,
+    tx: &Sender<UiEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let mut local = Vec::new();
+    let strata_loaded = strata.lock().await.is_some();
+    let active_http_cfg = strata_http
+        .lock()
+        .await
+        .as_ref()
+        .map(|rt| normalize_path_key(&rt.config_path.to_string_lossy()));
+
+    // 0. Strata q4_lite HTTP models (Qwen4-35B-A3B Plato v3 Heretic, Clean, Stock, etc.)
+    for spec in discover_strata_http_configs(cfg) {
+        let is_loaded = active_http_cfg
+            .as_deref()
+            .map(|p| p == normalize_path_key(&spec.config_path.to_string_lossy()))
+            .unwrap_or(false);
+        local.push(ModelEntry {
+            id: format!("local:{}", spec.config_path.display()),
+            label: spec.label,
+            is_local: true,
+            size_label: format!("{:.1} GB", spec.size_bytes as f64 / 1e9),
+            loaded: is_loaded,
+        });
+    }
+
+    // 1. Strata Inkling model
+    if let Some((_, pack, _, vision)) = cfg.resolve_strata_files() {
+        let bytes = std::fs::metadata(&pack).map(|m| m.len()).unwrap_or(0);
+        let name = pack.file_stem().and_then(|s| s.to_str()).unwrap_or("Inkling");
+        let sq = name
+            .split('-')
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|w| w[0].eq_ignore_ascii_case("sq"))
+            .map(|w| format!("SQ-{}", w[1]))
+            .unwrap_or_else(|| "local".into());
+        let label = format!(
+            "Inkling 2 Mini · {}{}",
+            sq,
+            if vision.is_some() { " + Vision" } else { "" }
+        );
+        local.push(ModelEntry {
+            id: format!("local:{}", pack.display()),
+            label,
+            is_local: true,
+            size_label: format!("{:.1} GB", bytes as f64 / 1e9),
+            loaded: strata_loaded,
+        });
+    }
+
+    // 2. Scan GGUF models (Metal llama-server on Apple Silicon / CUDA-Vulkan llama-server elsewhere)
+    for g in discover_local_gguf_models(cfg) {
+        let is_loaded = active_http_cfg
+            .as_deref()
+            .map(|p| p == normalize_path_key(&g.path.to_string_lossy()))
+            .unwrap_or(false);
+        local.push(ModelEntry {
+            id: format!("local:{}", g.path.display()),
+            label: g.label,
+            is_local: true,
+            size_label: format!("{:.1} GB", g.size_bytes as f64 / 1e9),
+            loaded: is_loaded,
+        });
+    }
+
+    // 2b. Apple Silicon LM Studio (:1234) & MLX server (:8080 OpenAI /v1/models)
+    for (prefix, tag, base_url) in [
+        ("lmstudio:", "LM Studio", "http://127.0.0.1:1234/v1/models"),
+        ("mlx:", "MLX", "http://127.0.0.1:8080/v1/models"),
+    ] {
+        if let Ok(resp) = http.get(base_url).timeout(Duration::from_millis(600)).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
+                        for m in arr {
+                            if let Some(mid) = m.get("id").and_then(|x| x.as_str()) {
+                                local.push(ModelEntry {
+                                    id: format!("{prefix}{mid}"),
+                                    label: format!("{tag} · {mid}"),
+                                    is_local: true,
+                                    size_label: tag.into(),
+                                    loaded: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Ollama models
+    if let Ok(resp) = http
+        .get("http://127.0.0.1:11434/api/tags")
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    {
+        if let Ok(v) = resp.json::<Value>().await {
+            if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
+                for m in arr {
+                    if let Some(name) = m.get("name").and_then(|x| x.as_str()) {
+                        let bytes = m.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                        local.push(ModelEntry {
+                            id: format!("ollama:{name}"),
+                            label: format!("Ollama · {name}"),
+                            is_local: true,
+                            size_label: format!("{:.1} GB", bytes as f64 / 1e9),
+                            loaded: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. OpenRouter cloud models
+    let mut cloud = vec![
+        ModelEntry { id: "or:anthropic/claude-sonnet-4".into(), label: "Claude Sonnet 4".into(), is_local: false, size_label: "Cloud".into(), loaded: false },
+        ModelEntry { id: "or:openai/gpt-4o".into(), label: "GPT-4o".into(), is_local: false, size_label: "Cloud".into(), loaded: false },
+        ModelEntry { id: "or:google/gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), is_local: false, size_label: "Cloud".into(), loaded: false },
+    ];
+    if !cfg.openrouter_api_key.trim().is_empty() {
+        if let Ok(resp) = http
+            .get("https://openrouter.ai/api/v1/models")
+            .bearer_auth(cfg.openrouter_api_key.trim())
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
+                    cloud = arr
+                        .iter()
+                        .filter_map(|m| {
+                            let id = m.get("id")?.as_str()?;
+                            let name = m.get("name").and_then(|x| x.as_str()).unwrap_or(id);
+                            Some(ModelEntry {
+                                id: format!("or:{id}"),
+                                label: name.to_string(),
+                                is_local: false,
+                                size_label: "OR".into(),
+                                loaded: false,
+                            })
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+
+    emit(
+        tx,
+        wake,
+        UiEvent::ModelsUpdated {
+            cloud,
+            local,
+            active: cfg.active_model_id(),
+        },
+    );
+}
+
+fn panel_toolkit_name(p: PanelId) -> Option<&'static str> {
+    match p {
+        PanelId::Pcb | PanelId::Schematic => Some("pcb"),
+        PanelId::Sim => Some("sim"),
+        PanelId::Cad => Some("cad"),
+        PanelId::Music => Some("music"),
+        PanelId::Stocks => Some("stocks"),
+        PanelId::Capture => Some("capture"),
+        _ => None,
+    }
+}
+
+fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
+    let mut domains = vec!["pcb (Schematic/PCB/KiCad DRC)".to_string(), "sim (Peripheral Pretender Renode+SPICE simulator)".to_string()];
+    for (srv, n) in available_mcp {
+        domains.push(format!("{srv} ({n} MCP tools)"));
+    }
+    let toolkit_desc = format!(
+        "Load a tab's specialized toolkit (or MCP server) into this turn so its tools become available without cluttering context. Available: {}.",
+        domains.join(", ")
+    );
+    vec![
+        ToolDecl {
+            name: "jac__use_toolkit".into(),
+            description: toolkit_desc,
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string", "description": "Toolkit or MCP server name (e.g. 'pcb', 'sim', 'cad', or an MCP server name)." }
+                },
+                "required": ["domain"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__screenshot".into(),
+            description: "Capture the live Windows screen. Defaults to mode=\"ocr\" (in-process WinRT OCR with [x,y wxh] pixel coordinates, 0 GPU). Pass mode=\"both\" or \"vision\" for visual layout/colors/graphics.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["ocr", "both", "vision"] }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__desktop_observe".into(),
+            description: "Inspect the live Windows desktop for GUI automation: extracts the Win32 UIAutomation accessibility tree (buttons, inputs, tabs, menus, links with exact screen coordinates) + visible window list + Set-of-Mark [1][2][3] numbered screenshot so you can click reliably by `elem_id`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "window": { "type": "string", "description": "Optional window title substring to target (defaults to current foreground window)." },
+                    "include_som": { "type": "boolean", "description": "Default true: draw numbered [1][2][3] Set-of-Mark badges on the screenshot." },
+                    "include_image": { "type": "boolean", "description": "Default true: attach the annotated screenshot to vision input (set false for text-only UIA tree inspection)." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__desktop_act".into(),
+            description: "Perform a native Windows GUI action via Win32 SendInput with automatic screen-change verification. Prefer `elem_id` from the latest `jac__desktop_observe` call over raw `x,y` pixels.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["click", "double_click", "right_click", "move", "drag", "scroll", "type_text", "hotkey", "focus_window", "launch_app", "wait"]
+                    },
+                    "elem_id": { "type": "integer", "description": "Set-of-Mark element ID from jac__desktop_observe (e.g. 12)." },
+                    "x": { "type": "integer", "description": "Fallback screen X pixel coordinate (if elem_id omitted)." },
+                    "y": { "type": "integer", "description": "Fallback screen Y pixel coordinate (if elem_id omitted)." },
+                    "x2": { "type": "integer", "description": "Drag destination X pixel coordinate." },
+                    "y2": { "type": "integer", "description": "Drag destination Y pixel coordinate." },
+                    "text": { "type": "string", "description": "Unicode text to type (for type_text) or executable/URI (for launch_app)." },
+                    "keys": { "type": "array", "items": { "type": "string" }, "description": "Key chord for hotkey, e.g. [\"ctrl\", \"s\"] or [\"alt\", \"tab\"]." },
+                    "window": { "type": "string", "description": "Window title substring for focus_window." },
+                    "amount": { "type": "integer", "description": "Scroll notches (negative = down, positive = up; default -3)." },
+                    "ms": { "type": "integer", "description": "Milliseconds to wait (for wait, max 10000)." }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__desktop_crop".into(),
+            description: "Capture a 2x-zoomed high-detail screenshot crop of a screen region (x, y, w, h) to inspect tiny toolbar icons, small labels, or dense UI.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "w": { "type": "integer" },
+                    "h": { "type": "integer" }
+                },
+                "required": ["x", "y", "w", "h"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__ui_open_panel".into(),
+            description: "Open a JAC panel tab (projects, workflow, models, music, mcp, pcb, schematic, sim, cad, capture, stocks, neuro, zeldovich, vesuvius, setup, settings). By default opens split beside Chat so the user can keep chatting while watching the panel. Also auto-loads that tab's toolkit.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "panel": { "type": "string" },
+                    "split": { "type": "boolean", "description": "Default true: dock beside Chat on the right instead of covering Chat." }
+                },
+                "required": ["panel"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__ui_open_file".into(),
+            description: "Open a file from disk in JAC's VS Code-style code editor tab (or native PDF viewer if .pdf). Defaults to split beside Chat so the user can view/edit while talking.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute or workspace-relative file path." },
+                    "split": { "type": "boolean", "description": "Default true: open beside Chat on the right." }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__open_datasheet".into(),
+            description: "Find a cached local PDF or auto-download the official Microchip datasheet (via ~/.mchp_packs/index.idx -> C:\\pp\\datasheets\\) and open it directly inside JAC's native PDF viewer tab beside Chat. Accepts a device part number (e.g. 'PIC32CM1216MC00048', 'ATSAMD21J18A', 'AVR128DA48') or local .pdf path.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "device_or_path": { "type": "string", "description": "Microchip MCU/part name or local PDF file path." },
+                    "page": { "type": "integer", "description": "Optional 1-indexed page number to jump to." },
+                    "split": { "type": "boolean", "description": "Default true: open beside Chat on the right." }
+                },
+                "required": ["device_or_path"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__search_datasheet".into(),
+            description: "Search full text inside a Microchip datasheet PDF (auto-resolving/downloading if needed) for electrical specs, sleep/standby currents, register maps, pinouts, or errata. Returns matching page numbers and text snippets, and optionally opens the top match in JAC's native PDF viewer.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "device_or_path": { "type": "string", "description": "Microchip MCU/part name or local PDF file path." },
+                    "query": { "type": "string", "description": "Search query (e.g. 'Standby', 'ADC', 'SERCOM', 'Electrical Characteristics')." },
+                    "open_first_hit": { "type": "boolean", "description": "Default true: open the PDF beside Chat and jump to the first matching page." }
+                },
+                "required": ["device_or_path", "query"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__find_microchip_part".into(),
+            description: "Parametric & lowest-power search across all ~3,790 Microchip MCUs & MPUs indexed from ~/.mchp_packs/index.idx (ARM Cortex-M0+/M23/M4/M33/M7, AVR, PIC16/18/24/32, dsPIC, Wireless LoRa/BLE). Ranks by lowest power (Active µA/MHz, Sleep µA, Deep Sleep nA) by default and flags parts with live boards in JAC's 90-board Renode simulator.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Free-text filter (e.g. 'Cortex-M0+', 'SAML21', 'PIC16LF', 'LoRa', '5V', 'touch')." },
+                    "arch_group": { "type": "string", "description": "Optional architecture filter: 'ARM', 'AVR', 'PIC8', 'PIC16', 'dsPIC', 'PIC32 MIPS', 'Wireless', 'Linux MPU'." },
+                    "min_flash_kb": { "type": "integer", "description": "Minimum Flash size in KB." },
+                    "min_sram_kb": { "type": "integer", "description": "Minimum SRAM size in KB." },
+                    "min_pins": { "type": "integer", "description": "Minimum package pin count." },
+                    "max_pins": { "type": "integer", "description": "Maximum package pin count." },
+                    "peripherals": { "type": "array", "items": { "type": "string" }, "description": "Required peripheral keywords (e.g. ['adc', 'usb', 'can', 'dma', 'touch', 'lcd'])." },
+                    "sort_by": { "type": "string", "enum": ["lowest_power", "flash", "speed", "name"], "description": "Default 'lowest_power'." },
+                    "only_sim_ready": { "type": "boolean", "description": "If true, only return parts with a live simulated dev board in JAC's Renode Simulator." },
+                    "only_ultra_low_power": { "type": "boolean", "description": "If true, restrict to picoPower / nanoWatt XLP devices (<=1.25 µA sleep)." },
+                    "limit": { "type": "integer", "description": "Max rows to return (default 12)." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__compare_microchip_power".into(),
+            description: "Given a reference Microchip MCU (e.g. 'ATSAMD21G18A', 'PIC16F18446', 'PIC32CM1216MC00048', 'ATmega328P', 'PIC32MX'), automatically finds the lowest-power drop-in LF/XLP twins and lower-power family migration options across Microchip's portfolio with Active µA/MHz, Sleep µA, Deep Sleep nA, % sleep savings, Microchip dev kits, JAC Renode sim readiness, and datasheet links.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "Reference Microchip part number (e.g. 'SAMD21G18A', 'PIC16F18446', 'AVR128DB48')." },
+                    "max_alternatives": { "type": "integer", "description": "Max lower-power alternatives to compare (default 6)." }
+                },
+                "required": ["device"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__power_budget".into(),
+            description: "Calculate estimated battery life (hours/days/months/years), average current (µA), and Active vs Sleep % breakdown for one or more Microchip MCUs under a real duty cycle & battery (CR2032, CR2450, 2xAA, 2xAAA, LiPo 500mAh, 18650, ER14505 Li-SOCl2, or custom mAh). Can automatically include lower-power Microchip alternatives for a baseline device.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "devices": { "type": "array", "items": { "type": "string" }, "description": "Microchip MCU names to evaluate (e.g. ['ATSAMD21G18A', 'ATSAML21E18B', 'PIC16LF18446'])." },
+                    "include_lower_power_alternatives": { "type": "boolean", "description": "If true (default when 1 device given), auto-compare against the top lower-power Microchip alternatives." },
+                    "battery": { "type": "string", "description": "Battery preset: 'cr2032' (default), 'cr2450', '2xaaa', '2xaa', 'lipo500', '18650', 'er14505'." },
+                    "battery_mah": { "type": "number", "description": "Optional custom battery capacity in mAh (overrides preset capacity)." },
+                    "active_mhz": { "type": "number", "description": "CPU clock in MHz while awake (default 12.0)." },
+                    "active_ms": { "type": "number", "description": "Awake burst duration in milliseconds per cycle (default 5.0)." },
+                    "period_s": { "type": "number", "description": "Wake period in seconds (default 10.0)." },
+                    "sleep_mode": { "type": "string", "enum": ["standby", "deep_sleep"], "description": "Sleep mode between wakes (default 'standby')." },
+                    "external_active_ma": { "type": "number", "description": "Extra sensor/radio/LED current in mA during wake burst (default 0.0)." },
+                    "external_sleep_ua": { "type": "number", "description": "Extra external quiescent current in µA during sleep (default 0.0)." }
+                },
+                "required": ["devices"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__inspect_silicon".into(),
+            description: "Read official Microchip DFP silicon XML (.atdf / .PIC from installed packs) for zero-hallucination Memory Map, exact on-chip Peripheral Counts & Base Addresses, Package Pinout & Pinmux table, or Peripheral Register & Bitfield Maps (exact hex offsets, reset values, bit ranges [hi:lo], masks). Use this before writing bare-metal firmware or answering pinout/register questions!".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "Microchip MCU name (e.g. 'ATSAML21E18B', 'PIC32CM1216MC00048', 'PIC16LF18446', 'AVR128DB48')." },
+                    "section": { "type": "string", "enum": ["summary", "pinout", "registers"], "description": "What to inspect: 'summary' (memory + peripheral counts + base addrs), 'pinout' (pin # -> pad -> mux functions), or 'registers' (exact registers & bitfields)." },
+                    "filter": { "type": "string", "description": "Optional filter: for 'pinout', pad or function like 'PA04', 'SERCOM', 'ADC', 'CAN'; for 'registers', module or register/bitfield name like 'PM', 'STDBYCFG', 'SUPC', 'ADC', 'SERCOM', 'ADCON0'." }
+                },
+                "required": ["device"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__find_silicon_by_peripherals".into(),
+            description: "Find the lowest-power Microchip MCUs whose actual installed .atdf / .PIC silicon files verify exact on-chip peripheral counts (e.g. ['SERCOM:4', 'ADC:1', 'DAC:1'], ['CAN:2', 'ADC:1'], ['OPAMP', 'ADC'], ['USB', 'AES']).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "peripherals": { "type": "array", "items": { "type": "string" }, "description": "Required silicon modules with optional ':count' (e.g. ['SERCOM:4', 'ADC:1', 'OPAMP'])." },
+                    "arch_group": { "type": "string", "description": "Optional architecture filter: 'ARM', 'AVR', 'PIC8', 'PIC16', 'dsPIC', 'PIC32 MIPS', 'Wireless'." },
+                    "min_flash_kb": { "type": "integer", "description": "Optional minimum Flash in KB." },
+                    "max_pins": { "type": "integer", "description": "Optional maximum package pin count." },
+                    "limit": { "type": "integer", "description": "Max verified devices to return (default 10)." }
+                },
+                "required": ["peripherals"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__drop_mcu_to_pcb".into(),
+            description: "Auto-drop a chosen Microchip MCU (e.g. 'ATSAML21E18B', 'PIC16LF18446', 'AVR128DB48') into JAC's live KiCad Schematic & PCB workspace with decoupling caps (100nF + 4.7uF), reset pull-up, status LED + 330R, architecture-correct debug header (SWD/UPDI/ICSP), USB-C power, net wiring, auto-placement, and auto-routing — then open the PCB tab beside Chat.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "Microchip MCU part name (e.g. 'ATSAML21E18B', 'PIC16LF18446', 'AVR128DB48')." },
+                    "reset_board": { "type": "boolean", "description": "Default true: start a fresh schematic/PCB before dropping the MCU starter circuit." },
+                    "auto_route": { "type": "boolean", "description": "Default true: auto-place and auto-route PCB traces." },
+                    "open_view": { "type": "string", "enum": ["pcb", "schematic", "none"], "description": "Default 'pcb': dock PCB or Schematic beside Chat." }
+                },
+                "required": ["device"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__simulate_any_chip".into(),
+            description: "On-demand Any-Chip Synthesizer: take ANY of the 3,714 locally installed Microchip MCUs (ARM SAM/PIC32C, AVR8X/ATmega/ATtiny, PIC16F1xxxx, PIC18F Q/K, PIC24F/dsPIC33CK, PIC32M MIPS), synthesize its Renode device descriptor and bare-IC package on the fly if not already built, hot-load it into the live Renode simulator (:8080), and open the Simulator panel beside Chat.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "device": { "type": "string", "description": "Microchip MCU part number (e.g. 'ATSAMD21G16B', 'PIC16F18346', 'AVR32DB28', 'ATtiny806', 'PIC32MX170F256B')." },
+                    "package": { "type": "string", "description": "Optional preferred IC package (e.g. 'TQFP48', 'QFN32', 'PDIP28', 'SOIC8')." },
+                    "open_sim": { "type": "boolean", "description": "Default true: open the Simulator tab beside Chat." }
+                },
+                "required": ["device"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__ui_set_editor_theme".into(),
+            description: "Switch JAC's VS Code code-editor color scheme (Tokyo Night, Catppuccin Mocha, One Dark Pro, Dracula, GitHub Dark, Monokai Pro, Nord, GitHub Light).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "scheme": { "type": "string" }
+                },
+                "required": ["scheme"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__read_file".into(),
+            description: "Read a UTF-8 text file from disk.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__write_file".into(),
+            description: "Write UTF-8 text to a file on disk.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__list_dir".into(),
+            description: "List entries in a directory.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            }),
+        },
+        ToolDecl {
+            name: "jac__run_shell".into(),
+            description: "Run a PowerShell command in the active workspace directory.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__recall".into(),
+            description: "Search past JAC conversations for context.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }),
+        },
+    ]
+}
+
+fn sim_toolkit_tools() -> Vec<ToolDecl> {
+    vec![ToolDecl {
+        name: "jac__sim_control".into(),
+        description: "Directly control JAC's Renode Simulator UI: switch boards across 90 Microchip kits & 38 mikroBUS Clicks (by ID or name like 'SAM D21 Xplained Pro' / 'ev15n46a'), open the visual Board Picker, switch view mode (bench/code/split/trace), load C code into Code Studio, select a starter sketch, or compile & hot-flash with arm-none-eabi-gcc.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["select_board", "open_board_picker", "set_view", "set_code", "build_flash", "select_sketch"]
+                },
+                "arg": {
+                    "type": "string",
+                    "description": "Board name/ID (for select_board), view mode 'bench'|'code'|'split'|'trace' (for set_view), or sketch ID 'blinky'|'breadboard_d13'|'morse_beacon'|'telemetry' (for select_sketch)."
+                },
+                "code": {
+                    "type": "string",
+                    "description": "C firmware source code to load into Code Studio (for set_code, or combined with build_flash to write + compile + flash in one step)."
+                }
+            },
+            "required": ["action"]
+        }),
+    }]
+}
+
+fn pcb_toolkit_tools() -> Vec<ToolDecl> {
+    vec![
+        ToolDecl {
+            name: "jac__pcb_state".into(),
+            description: "Get the current PCB/schematic summary (components, nets, available library parts), or pass reset=true to start a fresh board.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "reset": { "type": "boolean", "description": "If true, clear the current schematic/PCB before returning state." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_add_component".into(),
+            description: "Place a component on the schematic & PCB. Built-in types: resistor, capacitor, cap_polar, inductor, led, diode, npn, pnp, ic_generic, 555, esp32, connector_2pin, usb_c, vcc, gnd, 3v3.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string" },
+                    "value": { "type": "string" },
+                    "footprint": { "type": "string" },
+                    "lcsc": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "rotation": { "type": "number" }
+                },
+                "required": ["type"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_add_wire".into(),
+            description: "Connect two component pins with a schematic wire & net (e.g. from_comp=\"U1\", from_pin=\"GPIO0\", to_comp=\"R1\", to_pin=\"1\", net=\"LED_DRV\").".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "from_comp": { "type": "string" },
+                    "from_pin": { "type": "string" },
+                    "to_comp": { "type": "string" },
+                    "to_pin": { "type": "string" },
+                    "net": { "type": "string" }
+                },
+                "required": ["from_comp", "from_pin", "to_comp", "to_pin"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_remove_component".into(),
+            description: "Remove a component and its net connections by ref designator (e.g. \"R1\") or item id.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_auto_layout".into(),
+            description: "Connectivity-aware auto-placement for the schematic, PCB, or both (default \"both\").".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "view": { "type": "string", "enum": ["both", "schematic", "pcb"] }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_auto_route".into(),
+            description: "Run the 2-layer (F.Cu + B.Cu + automatic vias) obstacle-aware A* PCB autorouter across all nets using real KiCad footprint pads and keepouts.".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDecl {
+            name: "jac__pcb_add_zone".into(),
+            description: "Add a copper pour plane covering the board (defaults to a GND plane on B.Cu, layer=1; use layer=0 for F.Cu).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "net": { "type": "string" },
+                    "layer": { "type": "integer", "enum": [0, 1] }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_erc".into(),
+            description: "Run Electrical Rules Check (ERC) on the schematic to find unconnected pins, duplicate refs, output conflicts, and unpowered rails.".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDecl {
+            name: "jac__pcb_kicad_drc".into(),
+            description: "Export the board to .kicad_pcb and run real local KiCad CLI DRC (--refill-zones), returning exact error/warning/unconnected counts and violation details.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional output .kicad_pcb path." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_export".into(),
+            description: "Export PCB artifacts: format=\"pcb\" (.kicad_pcb + .kicad_pro + .kicad_dru), \"schematic\" (.kicad_sch), \"bom\" (JLCPCB CSV with LCSC #s), or \"render\" (KiCad 3D PNG preview).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["pcb", "schematic", "bom", "render"] },
+                    "path": { "type": "string" },
+                    "side": { "type": "string", "enum": ["top", "bottom"] }
+                },
+                "required": ["format"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__sim_bench_to_pcb".into(),
+            description: "Import the live Renode bare-chip bench system (:8080/api/project + /api/bench) into JAC's KiCad 10 Schematic & PCB server (:5051) with exact real KiCad 10 footprints (TQFP/QFN/DIP/SOIC/0402/0603/tactile/pot), wire all nets, auto-place, pour B.Cu GND, 2-layer A* route, and run KiCad CLI DRC.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "sim_url": { "type": "string", "description": "Optional Renode pp_web URL (default http://127.0.0.1:8080)." },
+                    "auto_route": { "type": "boolean", "description": "Run 2-layer A* autorouter (default true)." },
+                    "add_gnd_pour": { "type": "boolean", "description": "Add B.Cu GND copper pour (default true)." },
+                    "run_drc": { "type": "boolean", "description": "Run real KiCad CLI DRC after routing (default true)." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__verify_pcb_copper_in_sim".into(),
+            description: "Extract real 2-layer copper connectivity (tracks, vias, zones, pads) from the routed KiCad PCB on :5051, detect OPENS and SHORTS, and optionally push those exact real-world copper faults into the live Renode simulation (:8080) or restore the ideal bench.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "apply_to_sim": { "type": "boolean", "description": "Push detected copper opens/shorts into live Renode :8080 (default true)." },
+                    "restore_sim": { "type": "boolean", "description": "Restore original ideal bench wires and clear injected copper faults in Renode (default false)." },
+                    "sim_url": { "type": "string", "description": "Optional Renode pp_web URL (default http://127.0.0.1:8080)." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_import_kicad".into(),
+            description: "Import any real KiCad 8/9/10 .kicad_pcb file (footprints, pads, nets, F.Cu/B.Cu tracks, vias, zones) directly into JAC's live PCB studio, DRC, and 3D viewer.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to a .kicad_pcb file." }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_checkpoint".into(),
+            description: "Manage PCB design checkpoints: action=\"save\" (create labeled snapshot), \"list\" (list checkpoints), \"diff\" (component & copper track diff vs checkpoint id), or \"restore\" (roll back to checkpoint id).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["save", "list", "diff", "restore"] },
+                    "label": { "type": "string" },
+                    "id": { "type": "integer" }
+                },
+                "required": ["action"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_fab_pack".into(),
+            description: "Switch 2L/4L stackup (optional layers=2|4) and export a complete ready-to-upload JLCPCB/PCBWay manufacturing pack via KiCad 10 CLI: Gerbers, Excellon drill files, Pick-and-Place CPL CSV, BOM CSV, and gerbers_jlcpcb.zip.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "layers": { "type": "integer", "enum": [2, 4] },
+                    "out_dir": { "type": "string" }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_enclosure_check".into(),
+            description: "Run 3D ECAD/MCAD mechanical enclosure fit-check against real KiCad 10 STEP component bounding boxes: load an .stl/.obj/.glb/.step file via path, or generate a parametric snap-fit enclosure box via inner_height_mm.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "inner_height_mm": { "type": "number" }
+                }
+            }),
+        },
+    ]
+}
+
+const PCB_SERVER_URL: &str = "http://127.0.0.1:5051";
+
+fn find_pcb_tools_script() -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(6) {
+            cands.push(anc.join("server").join("pcb_tools.py"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(4) {
+            cands.push(anc.join("server").join("pcb_tools.py"));
+        }
+    }
+    // Compile-time crate parent fallback (<jac>/jac-rs/crates/jac-core -> <jac>/server/pcb_tools.py)
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for anc in manifest_dir.ancestors().take(5) {
+        cands.push(anc.join("server").join("pcb_tools.py"));
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+async fn ensure_pcb_server(http: &reqwest::Client) -> Result<()> {
+    let health = format!("{PCB_SERVER_URL}/health");
+    if http
+        .get(&health)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let script = find_pcb_tools_script()
+        .ok_or_else(|| anyhow!("PCB server :5051 is offline and server/pcb_tools.py was not found"))?;
+    let mut cmd = std::process::Command::new("python");
+    cmd.arg(&script)
+        .arg("5051")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let proc = cmd
+        .spawn()
+        .map_err(|e| anyhow!("Failed to launch pcb_tools.py: {e}"))?;
+    crate::job::assign_to_global_job(proc.id());
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if http
+            .get(&health)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+    }
+    Err(anyhow!("Started pcb_tools.py but :5051 did not become ready in time"))
+}
+
+async fn call_pcb_rpc(http: &reqwest::Client, tool: &str, args: Value) -> Result<Value> {
+    ensure_pcb_server(http).await?;
+    let resp = http
+        .post(PCB_SERVER_URL)
+        .timeout(Duration::from_secs(60))
+        .json(&json!({ "tool": tool, "args": args }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let v: Value = resp.json().await?;
+    if !status.is_success() || v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
+        let err = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("PCB server error");
+        return Err(anyhow!("{err}"));
+    }
+    Ok(v)
+}
+
+/// Auto-drop a Microchip MCU + essential support passives (100nF + 4.7uF decoupling, 10k reset
+/// pull-up, 330R + status LED, architecture-correct SWD/UPDI/ICSP debug header, USB-C power) into
+/// JAC's live KiCad Schematic & PCB server (:5051), wire core nets, place, and auto-route.
+pub async fn drop_microchip_mcu_to_pcb(
+    http: &reqwest::Client,
+    device_query: &str,
+    reset_board: bool,
+    auto_route: bool,
+) -> Result<String> {
+    let cat = crate::microchip::load_catalog();
+    let dev_opt = crate::microchip::find_device_by_name(cat, device_query).cloned();
+    let dev_name = dev_opt
+        .as_ref()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| device_query.trim().to_uppercase());
+    let arch = dev_opt
+        .as_ref()
+        .map(|d| d.arch_group.clone())
+        .unwrap_or_else(|| "ARM".into());
+    let pins = dev_opt.as_ref().and_then(|d| d.pins).unwrap_or(32);
+    let is_5v = dev_opt
+        .as_ref()
+        .is_some_and(|d| d.vdd_range.contains("5.50") && !d.vdd_range.contains("1.62"));
+
+    let pkg = match pins {
+        0..=20 => format!("SOIC-{pins}"),
+        21..=32 => format!("VQFN-{pins}"),
+        33..=64 => format!("TQFP-{pins}"),
+        _ => format!("TQFP-{pins}"),
+    };
+    let (dbg_lbl, rst_net) = match arch.as_str() {
+        "AVR" => ("UPDI_HDR", "UPDI_RST"),
+        "PIC8" | "PIC16" | "dsPIC" | "PIC32 MIPS" => ("ICSP_HDR", "MCLR"),
+        _ => ("SWD_HDR", "NRST"),
+    };
+    let (pwr_type, pwr_net) = if is_5v { ("vcc", "5V") } else { ("3v3", "3V3") };
+
+    if reset_board {
+        let _ = call_pcb_rpc(http, "reset", json!({})).await?;
+    }
+
+    let add = |ctype: &str, val: &str, fp: &str, x: f64, y: f64| {
+        let http = http.clone();
+        let args = json!({
+            "type": ctype,
+            "x": x,
+            "y": y,
+            "rotation": 0.0,
+            "properties": { "value": val, "footprint": fp }
+        });
+        async move {
+            let v = call_pcb_rpc(&http, "add_component", args).await?;
+            Ok::<String, anyhow::Error>(
+                v.get("component")
+                    .and_then(|c| c.get("ref"))
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+            )
+        }
+    };
+
+    let u1 = add("ic_generic", &dev_name, &pkg, 0.0, 0.0).await?;
+    let c1 = add("capacitor", "100nF", "0402", -120.0, -60.0).await?;
+    let c2 = add("capacitor", "4.7uF", "0603", -120.0, 0.0).await?;
+    let r1 = add("resistor", "10k", "0402", -120.0, 60.0).await?;
+    let r2 = add("resistor", "330R", "0402", 120.0, -20.0).await?;
+    let d1 = add("led", "Green", "0603", 200.0, -20.0).await?;
+    let j1 = add("connector_2pin", dbg_lbl, "PinHeader_1x02", 120.0, 60.0).await?;
+    let j2 = add("usb_c", "USB-C PWR", "USB_C_Receptacle", -220.0, 0.0).await?;
+    let pwr = add(pwr_type, pwr_net, "", -60.0, -110.0).await?;
+    let gnd = add("gnd", "GND", "", 0.0, 110.0).await?;
+
+    let wires = [
+        (&pwr, "1", &u1, "1", pwr_net),
+        (&pwr, "1", &c1, "1", pwr_net),
+        (&pwr, "1", &c2, "1", pwr_net),
+        (&pwr, "1", &r1, "1", pwr_net),
+        (&j2, "VBUS", &pwr, "1", pwr_net),
+        (&u1, "3", &gnd, "1", "GND"),
+        (&c1, "2", &gnd, "1", "GND"),
+        (&c2, "2", &gnd, "1", "GND"),
+        (&d1, "K", &gnd, "1", "GND"),
+        (&j1, "2", &gnd, "1", "GND"),
+        (&j2, "GND", &gnd, "1", "GND"),
+        (&r1, "2", &u1, "2", rst_net),
+        (&u1, "4", &j1, "1", dbg_lbl),
+        (&u1, "5", &r2, "1", "LED0_DRV"),
+        (&r2, "2", &d1, "A", "LED0_A"),
+    ];
+    let mut wired = 0usize;
+    for (fc, fp, tc, tp, net) in wires {
+        if call_pcb_rpc(
+            http,
+            "add_wire",
+            json!({
+                "from_comp": fc,
+                "from_pin": fp,
+                "to_comp": tc,
+                "to_pin": tp,
+                "net": net
+            }),
+        )
+        .await
+        .is_ok()
+        {
+            wired += 1;
+        }
+    }
+
+    let _ = call_pcb_rpc(http, "auto_place_sch", json!({})).await;
+    let _ = call_pcb_rpc(http, "auto_place_pcb", json!({})).await;
+    let routed = if auto_route {
+        call_pcb_rpc(http, "auto_route_all", json!({}))
+            .await
+            .ok()
+            .and_then(|v| v.get("routed").and_then(|x| x.as_u64()))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    Ok(format!(
+        "Dropped `{dev_name}` ({pkg}, {pwr_net} rail, `{dbg_lbl}`) onto JAC Schematic & PCB: \
+         10 parts (`{u1}`, `{c1}` 100nF, `{c2}` 4.7uF, `{r1}` 10k, `{r2}` 330R, `{d1}` LED, `{j1}` {dbg_lbl}, `{j2}` USB-C, power/GND), \
+         {wired} net connections, auto-placed & {routed} PCB traces routed."
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_tool(
+    name: &str,
+    args: Value,
+    cwd: &str,
+    http: &reqwest::Client,
+    mcp: &McpManager,
+    active_toolkits: &mut std::collections::HashSet<String>,
+    abort: &Arc<AtomicBool>,
+    tx: &Sender<UiEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> (String, bool, Vec<String>) {
+    if name.starts_with("mcp__") {
+        return match mcp.call_tool(name, args).await {
+            Ok(out) => (out, false, Vec::new()),
+            Err(e) => (format!("MCP error: {e}"), true, Vec::new()),
+        };
+    }
+    match name {
+        "jac__use_toolkit" => {
+            let dom = args
+                .get("domain")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if dom.is_empty() {
+                return ("Specify a toolkit domain (e.g. 'pcb', 'sim', 'cad', or an MCP server name).".into(), true, Vec::new());
+            }
+            active_toolkits.insert(dom.clone());
+            let mcp_tools = mcp.tools_for_toolkits(active_toolkits).await;
+            let mut names: Vec<String> = Vec::new();
+            if dom == "pcb" {
+                names.extend(pcb_toolkit_tools().into_iter().map(|t| t.name));
+            }
+            if dom == "sim" {
+                names.extend(sim_toolkit_tools().into_iter().map(|t| t.name));
+            }
+            names.extend(mcp_tools.into_iter().map(|t| t.name));
+            if names.is_empty() {
+                (format!("Loaded toolkit '{dom}', but no matching MCP server is currently connected. Check the MCP Servers tab."), false, Vec::new())
+            } else {
+                (format!("Loaded toolkit '{dom}'. Newly available tools ({}): {}", names.len(), names.join(", ")), false, Vec::new())
+            }
+        }
+        "jac__screenshot" => {
+            let mode = args.get("mode").and_then(|x| x.as_str()).unwrap_or("ocr");
+            let run_ocr = mode != "vision";
+            let attach_img = mode == "both" || mode == "vision";
+            let out_path = jac_home_dir()
+                .join("screenshots")
+                .join(format!("shot-{}.png", chrono::Utc::now().timestamp_millis()));
+            match tokio::task::spawn_blocking(move || win_native::capture_screen_and_ocr(&out_path, run_ocr)).await {
+                Ok(Ok(cap)) => {
+                    let report = if run_ocr {
+                        win_native::format_ocr_report(&cap, 220)
+                    } else {
+                        format!("captured full screen ({}x{}) to {}", cap.width, cap.height, cap.path)
+                    };
+                    let imgs = if attach_img { vec![cap.path] } else { Vec::new() };
+                    (report, false, imgs)
+                }
+                Ok(Err(e)) => (format!("Screenshot error: {e}"), true, Vec::new()),
+                Err(e) => (format!("Screenshot panic: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__desktop_observe" => {
+            let win_q = args.get("window").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let include_som = args.get("include_som").and_then(|x| x.as_bool()).unwrap_or(true);
+            let include_img = args.get("include_image").and_then(|x| x.as_bool()).unwrap_or(true);
+            let out_path = jac_home_dir()
+                .join("screenshots")
+                .join(format!("obs-{}.png", chrono::Utc::now().timestamp_millis()));
+            match tokio::task::spawn_blocking(move || {
+                crate::desktop::desktop_observe(&out_path, win_q.as_deref(), include_som)
+            })
+            .await
+            {
+                Ok(Ok((report, img_path))) => {
+                    let imgs = if include_img { vec![img_path] } else { Vec::new() };
+                    (report, false, imgs)
+                }
+                Ok(Err(e)) => (format!("Desktop observe error: {e}"), true, Vec::new()),
+                Err(e) => (format!("Desktop observe panic: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__desktop_act" => {
+            let args_c = args.clone();
+            match tokio::task::spawn_blocking(move || crate::desktop::desktop_act(&args_c)).await {
+                Ok(Ok(msg)) => (msg, false, Vec::new()),
+                Ok(Err(e)) => (format!("Desktop action error: {e}"), true, Vec::new()),
+                Err(e) => (format!("Desktop action panic: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__desktop_crop" => {
+            let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let w = args.get("w").and_then(|v| v.as_u64()).unwrap_or(320) as u32;
+            let h = args.get("h").and_then(|v| v.as_u64()).unwrap_or(240) as u32;
+            let out_path = jac_home_dir()
+                .join("screenshots")
+                .join(format!("crop-{}.png", chrono::Utc::now().timestamp_millis()));
+            match tokio::task::spawn_blocking(move || {
+                crate::desktop::desktop_crop(&out_path, x, y, w, h)
+            })
+            .await
+            {
+                Ok(Ok((msg, img_path))) => (msg, false, vec![img_path]),
+                Ok(Err(e)) => (format!("Desktop crop error: {e}"), true, Vec::new()),
+                Err(e) => (format!("Desktop crop panic: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__ui_open_panel" => {
+            let p = args.get("panel").and_then(|x| x.as_str()).unwrap_or("");
+            let beside_chat = args.get("split").and_then(|x| x.as_bool()).unwrap_or(true);
+            if let Some(pid) = PanelId::from_name(p) {
+                emit(tx, wake, UiEvent::OpenPanelSplit { panel: pid, beside_chat });
+                if let Some(tk) = panel_toolkit_name(pid) {
+                    active_toolkits.insert(tk.to_string());
+                }
+                (
+                    format!(
+                        "Opened panel: {}{}",
+                        pid.label(),
+                        if beside_chat && pid != PanelId::Chat { " (docked beside Chat)" } else { "" }
+                    ),
+                    false,
+                    Vec::new(),
+                )
+            } else {
+                (format!("Unknown panel: {p}"), true, Vec::new())
+            }
+        }
+        "jac__ui_open_file" => {
+            let p = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            let beside_chat = args.get("split").and_then(|x| x.as_bool()).unwrap_or(true);
+            let full = resolve_path(cwd, p);
+            if full.is_file() {
+                if full
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                {
+                    emit(
+                        tx,
+                        wake,
+                        UiEvent::OpenPdf {
+                            path: full.clone(),
+                            page: None,
+                            search_query: None,
+                            beside_chat,
+                        },
+                    );
+                    (format!("Opened {} in native PDF Viewer", full.display()), false, Vec::new())
+                } else {
+                    emit(tx, wake, UiEvent::OpenFile { path: full.clone(), beside_chat });
+                    (format!("Opened {} in Code Editor", full.display()), false, Vec::new())
+                }
+            } else {
+                (format!("File not found: {}", full.display()), true, Vec::new())
+            }
+        }
+        "jac__open_datasheet" => {
+            let q = args
+                .get("device_or_path")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let page = args
+                .get("page")
+                .and_then(|x| x.as_u64())
+                .map(|n| n.max(1) as usize);
+            let beside_chat = args.get("split").and_then(|x| x.as_bool()).unwrap_or(true);
+            if q.is_empty() {
+                ("Missing required 'device_or_path' parameter".into(), true, Vec::new())
+            } else {
+                let cwd_p = resolve_path(cwd, &q);
+                let query_resolved = if cwd_p.is_file() {
+                    cwd_p.to_string_lossy().to_string()
+                } else {
+                    q.clone()
+                };
+                match tokio::task::spawn_blocking(move || {
+                    let pdf_path = crate::pdf::resolve_or_download_datasheet(&query_resolved)?;
+                    let pages = crate::pdf::pdf_page_count(&pdf_path).unwrap_or(0);
+                    Ok::<(PathBuf, usize), anyhow::Error>((pdf_path, pages))
+                })
+                .await
+                {
+                    Ok(Ok((pdf_path, pages))) => {
+                        emit(
+                            tx,
+                            wake,
+                            UiEvent::OpenPdf {
+                                path: pdf_path.clone(),
+                                page,
+                                search_query: None,
+                                beside_chat,
+                            },
+                        );
+                        let p_note = page
+                            .map(|p| format!(" at page {p}"))
+                            .unwrap_or_default();
+                        (
+                            format!(
+                                "Opened datasheet `{}` ({pages} pages){p_note} in JAC's native PDF Viewer.",
+                                pdf_path.display()
+                            ),
+                            false,
+                            Vec::new(),
+                        )
+                    }
+                    Ok(Err(e)) => (format!("Datasheet resolve/download failed: {e}"), true, Vec::new()),
+                    Err(e) => (format!("Datasheet worker panic: {e}"), true, Vec::new()),
+                }
+            }
+        }
+        "jac__search_datasheet" => {
+            let dev = args
+                .get("device_or_path")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let query = args
+                .get("query")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let open_first = args
+                .get("open_first_hit")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            if dev.is_empty() || query.is_empty() {
+                (
+                    "Both 'device_or_path' and 'query' are required for jac__search_datasheet".into(),
+                    true,
+                    Vec::new(),
+                )
+            } else {
+                let cwd_p = resolve_path(cwd, &dev);
+                let dev_resolved = if cwd_p.is_file() {
+                    cwd_p.to_string_lossy().to_string()
+                } else {
+                    dev.clone()
+                };
+                let q_clone = query.clone();
+                match tokio::task::spawn_blocking(move || {
+                    let pdf_path = crate::pdf::resolve_or_download_datasheet(&dev_resolved)?;
+                    let hits = crate::pdf::search_pdf_text(&pdf_path, &q_clone, 8)?;
+                    Ok::<(PathBuf, Vec<crate::pdf::PdfSearchHit>), anyhow::Error>((pdf_path, hits))
+                })
+                .await
+                {
+                    Ok(Ok((pdf_path, hits))) => {
+                        if open_first {
+                            let first_page = hits.first().map(|h| h.page);
+                            emit(
+                                tx,
+                                wake,
+                                UiEvent::OpenPdf {
+                                    path: pdf_path.clone(),
+                                    page: first_page,
+                                    search_query: Some(query.clone()),
+                                    beside_chat: true,
+                                },
+                            );
+                        }
+                        if hits.is_empty() {
+                            (
+                                format!(
+                                    "No matches for \"{query}\" in `{}`.",
+                                    pdf_path.display()
+                                ),
+                                false,
+                                Vec::new(),
+                            )
+                        } else {
+                            let mut out = format!(
+                                "Found {} matches for \"{query}\" in `{}`:\n",
+                                hits.len(),
+                                pdf_path.display()
+                            );
+                            for h in &hits {
+                                out.push_str(&format!("- Page {}: {}\n", h.page, h.snippet));
+                            }
+                            (out, false, Vec::new())
+                        }
+                    }
+                    Ok(Err(e)) => (format!("Datasheet search failed: {e}"), true, Vec::new()),
+                    Err(e) => (format!("Datasheet search panic: {e}"), true, Vec::new()),
+                }
+            }
+        }
+        "jac__find_microchip_part" => {
+            let q = crate::microchip::PartQuery {
+                query: args.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                arch_group: args.get("arch_group").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                min_flash_kb: args.get("min_flash_kb").and_then(|x| x.as_u64()).map(|v| v as u32),
+                min_sram_kb: args.get("min_sram_kb").and_then(|x| x.as_u64()).map(|v| v as u32),
+                min_pins: args.get("min_pins").and_then(|x| x.as_u64()).map(|v| v as u32),
+                max_pins: args.get("max_pins").and_then(|x| x.as_u64()).map(|v| v as u32),
+                peripherals: args
+                    .get("peripherals")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default(),
+                sort_by: args
+                    .get("sort_by")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("lowest_power")
+                    .to_string(),
+                only_sim_ready: args.get("only_sim_ready").and_then(|x| x.as_bool()).unwrap_or(false),
+                only_ultra_low_power: args
+                    .get("only_ultra_low_power")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                limit: args.get("limit").and_then(|x| x.as_u64()).unwrap_or(12) as usize,
+            };
+            match tokio::task::spawn_blocking(move || {
+                let cat = crate::microchip::load_catalog();
+                let hits = crate::microchip::search_parts(cat, &q);
+                crate::microchip::format_search_report(&q, &hits, cat.len())
+            })
+            .await
+            {
+                Ok(report) => (report, false, Vec::new()),
+                Err(e) => (format!("Microchip part search panic: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__compare_microchip_power" => {
+            let dev_q = args
+                .get("device")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let max_alt = args
+                .get("max_alternatives")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(6) as usize;
+            if dev_q.is_empty() {
+                ("Missing required 'device' parameter for jac__compare_microchip_power".into(), true, Vec::new())
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    let cat = crate::microchip::load_catalog();
+                    if let Some(base) = crate::microchip::find_device_by_name(cat, &dev_q) {
+                        let alts = crate::microchip::find_lower_power_alternatives(cat, base, max_alt);
+                        Ok(crate::microchip::format_power_comparison_report(base, &alts))
+                    } else {
+                        Err(format!(
+                            "Device '{dev_q}' not found in Microchip DFP catalog ({} parts). Try `jac__find_microchip_part` with a family/keyword.",
+                            cat.len()
+                        ))
+                    }
+                })
+                .await
+                {
+                    Ok(Ok(report)) => (report, false, Vec::new()),
+                    Ok(Err(msg)) => (msg, true, Vec::new()),
+                    Err(e) => (format!("Microchip power comparison panic: {e}"), true, Vec::new()),
+                }
+            }
+        }
+        "jac__power_budget" => {
+            let dev_list: Vec<String> = args
+                .get("devices")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default();
+            let auto_alt = args
+                .get("include_lower_power_alternatives")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(dev_list.len() == 1);
+            let bat_name = args.get("battery").and_then(|x| x.as_str()).unwrap_or("cr2032");
+            let preset = crate::microchip::find_battery_preset(bat_name);
+            let custom_mah = args.get("battery_mah").and_then(|x| x.as_f64());
+            let workload = crate::microchip::PowerWorkload {
+                battery_label: if let Some(m) = custom_mah {
+                    format!("Custom Battery ({m:.0} mAh)")
+                } else {
+                    preset.label.to_string()
+                },
+                battery_mah: custom_mah.unwrap_or(preset.mah),
+                usable_factor: preset.usable_factor,
+                self_discharge_ua: preset.self_discharge_ua,
+                active_mhz: args.get("active_mhz").and_then(|x| x.as_f64()).unwrap_or(12.0),
+                active_ms: args.get("active_ms").and_then(|x| x.as_f64()).unwrap_or(5.0),
+                period_s: args.get("period_s").and_then(|x| x.as_f64()).unwrap_or(10.0),
+                deep_sleep: args
+                    .get("sleep_mode")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("deep_sleep")),
+                external_active_ma: args.get("external_active_ma").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                external_sleep_ua: args.get("external_sleep_ua").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            };
+            if dev_list.is_empty() {
+                ("Provide at least one device name in 'devices' for jac__power_budget.".into(), true, Vec::new())
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    let cat = crate::microchip::load_catalog();
+                    let mut chosen: Vec<&crate::microchip::MicrochipDevice> = Vec::new();
+                    for name in &dev_list {
+                        if let Some(d) = crate::microchip::find_device_by_name(cat, name) {
+                            if !chosen.iter().any(|x| x.name == d.name) {
+                                chosen.push(d);
+                            }
+                        }
+                    }
+                    let baseline_name = chosen.first().map(|d| d.name.clone());
+                    if auto_alt {
+                        if let Some(base) = chosen.first().copied() {
+                            for alt in crate::microchip::find_lower_power_alternatives(cat, base, 5) {
+                                if !chosen.iter().any(|x| x.name == alt.name) {
+                                    chosen.push(alt);
+                                }
+                            }
+                        }
+                    }
+                    let rows: Vec<crate::microchip::PowerBudgetRow> = chosen
+                        .iter()
+                        .map(|d| crate::microchip::estimate_power_budget(d, &workload))
+                        .collect();
+                    crate::microchip::format_power_budget_report(
+                        &workload,
+                        &rows,
+                        baseline_name.as_deref(),
+                    )
+                })
+                .await
+                {
+                    Ok(report) => (report, false, Vec::new()),
+                    Err(e) => (format!("Power budget calculation panic: {e}"), true, Vec::new()),
+                }
+            }
+        }
+        "jac__inspect_silicon" => {
+            let dev_q = args
+                .get("device")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let section = args
+                .get("section")
+                .and_then(|x| x.as_str())
+                .unwrap_or("summary")
+                .trim()
+                .to_ascii_lowercase();
+            let filter = args
+                .get("filter")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if dev_q.is_empty() {
+                ("Missing required 'device' parameter for jac__inspect_silicon".into(), true, Vec::new())
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    let dev = crate::dfp::load_silicon_device(&dev_q)?;
+                    let md = match section.as_str() {
+                        "pinout" | "pins" | "pinmux" => {
+                            crate::dfp::format_pinout_table(&dev, filter.as_deref(), 48)
+                        }
+                        "registers" | "regs" | "sfr" | "bitfields" => {
+                            let fq = filter.as_deref().unwrap_or("");
+                            crate::dfp::format_register_map(&dev, fq, 22)
+                        }
+                        _ => crate::dfp::format_silicon_summary(&dev),
+                    };
+                    Ok::<String, anyhow::Error>(md)
+                })
+                .await
+                {
+                    Ok(Ok(md)) => (md, false, Vec::new()),
+                    Ok(Err(e)) => (format!("Silicon inspection error: {e}"), true, Vec::new()),
+                    Err(e) => (format!("Silicon inspection panic: {e}"), true, Vec::new()),
+                }
+            }
+        }
+        "jac__find_silicon_by_peripherals" => {
+            let periphs: Vec<String> = args
+                .get("peripherals")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let arch = args.get("arch_group").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let min_flash = args.get("min_flash_kb").and_then(|x| x.as_u64()).map(|v| v as u32);
+            let max_pins = args.get("max_pins").and_then(|x| x.as_u64()).map(|v| v as u32);
+            let limit = args.get("limit").and_then(|x| x.as_u64()).unwrap_or(10) as usize;
+            match tokio::task::spawn_blocking(move || {
+                crate::dfp::find_silicon_verified_parts(
+                    &periphs,
+                    arch.as_deref(),
+                    min_flash,
+                    max_pins,
+                    limit,
+                )
+            })
+            .await
+            {
+                Ok(report) => (report, false, Vec::new()),
+                Err(e) => (format!("Silicon peripheral search panic: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__drop_mcu_to_pcb" => {
+            let dev_q = args
+                .get("device")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let reset_board = args.get("reset_board").and_then(|x| x.as_bool()).unwrap_or(true);
+            let do_route = args.get("auto_route").and_then(|x| x.as_bool()).unwrap_or(true);
+            let open_view = args.get("open_view").and_then(|x| x.as_str()).unwrap_or("pcb").to_string();
+            if dev_q.is_empty() {
+                ("Missing required 'device' parameter for jac__drop_mcu_to_pcb".into(), true, Vec::new())
+            } else {
+                match drop_microchip_mcu_to_pcb(http, &dev_q, reset_board, do_route).await {
+                    Ok(summary) => {
+                        active_toolkits.insert("pcb".into());
+                        emit(tx, wake, UiEvent::PcbUpdated);
+                        match open_view.to_ascii_lowercase().as_str() {
+                            "schematic" => emit(
+                                tx,
+                                wake,
+                                UiEvent::OpenPanelSplit {
+                                    panel: PanelId::Schematic,
+                                    beside_chat: true,
+                                },
+                            ),
+                            "none" => {}
+                            _ => emit(
+                                tx,
+                                wake,
+                                UiEvent::OpenPanelSplit {
+                                    panel: PanelId::Pcb,
+                                    beside_chat: true,
+                                },
+                            ),
+                        }
+                        (summary, false, Vec::new())
+                    }
+                    Err(e) => (format!("Drop MCU to PCB failed: {e}"), true, Vec::new()),
+                }
+            }
+        }
+        "jac__simulate_any_chip" => {
+            let dev_q = args
+                .get("device")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let pkg_opt = args
+                .get("package")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let open_sim = args.get("open_sim").and_then(|x| x.as_bool()).unwrap_or(true);
+            if dev_q.is_empty() {
+                ("Missing required 'device' parameter for jac__simulate_any_chip".into(), true, Vec::new())
+            } else {
+                let repo = {
+                    let cfg = crate::config::JacConfig::load();
+                    let mut cands = Vec::new();
+                    if !cfg.sim_repo_path.trim().is_empty() {
+                        cands.push(PathBuf::from(&cfg.sim_repo_path));
+                    }
+                    if let Some(home) = dirs::home_dir() {
+                        cands.push(home.join("Desktop").join("Projects").join("Peripheral Pretender"));
+                        cands.push(home.join("Projects").join("peripheral-pretender"));
+                    }
+                    cands
+                        .into_iter()
+                        .find(|p| p.join("scripts").join("synthesize_chip.py").is_file())
+                };
+                match repo {
+                    None => (
+                        "Could not locate scripts/synthesize_chip.py in configured simRepoPath.".into(),
+                        true,
+                        Vec::new(),
+                    ),
+                    Some(repo_dir) => {
+                        let dev_for_cmd = dev_q.clone();
+                        let pkg_for_cmd = pkg_opt.clone();
+                        let run = tokio::task::spawn_blocking(move || {
+                            let mut cmd = std::process::Command::new("py");
+                            cmd.current_dir(&repo_dir)
+                                .arg("scripts/synthesize_chip.py")
+                                .arg(&dev_for_cmd)
+                                .arg("--json")
+                                .stdin(std::process::Stdio::null());
+                            if let Some(pk) = pkg_for_cmd {
+                                cmd.arg("--package").arg(pk);
+                            }
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::process::CommandExt;
+                                cmd.creation_flags(0x08000000);
+                            }
+                            cmd.output()
+                        })
+                        .await;
+                        match run {
+                            Ok(Ok(out)) => {
+                                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                let parsed = serde_json::from_str::<Value>(&stdout).ok();
+                                if let Some(v) = parsed {
+                                    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
+                                        let bid = v.get("board_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or(&bid).to_string();
+                                        let synth = v.get("synthesized").and_then(|x| x.as_bool()).unwrap_or(false);
+                                        let arch = v.get("arch").and_then(|x| x.as_str()).unwrap_or("Renode");
+                                        let console = v.get("console").and_then(|x| x.as_str()).unwrap_or("VCOM");
+                                        // Hot-switch live Renode :8080 if running
+                                        let live_switched = http
+                                            .post("http://127.0.0.1:8080/api/request")
+                                            .timeout(Duration::from_secs(10))
+                                            .json(&json!({ "type": "select-board", "board": bid }))
+                                            .send()
+                                            .await
+                                            .map(|r| r.status().is_success())
+                                            .unwrap_or(false);
+                                        if open_sim {
+                                            emit(
+                                                tx,
+                                                wake,
+                                                UiEvent::OpenPanelSplit {
+                                                    panel: PanelId::Sim,
+                                                    beside_chat: true,
+                                                },
+                                            );
+                                        }
+                                        let status_tag = if synth { "Synthesized on-demand" } else { "Loaded existing bare-chip" };
+                                        let live_note = if live_switched {
+                                            "and switched live Renode (:8080) onto it."
+                                        } else {
+                                            "(open the Simulator panel to boot Renode :8080)."
+                                        };
+                                        (
+                                            format!(
+                                                "{status_tag}: **{name}** (`{bid}`, arch={arch}, console={console}) {live_note}"
+                                            ),
+                                            false,
+                                            Vec::new(),
+                                        )
+                                    } else {
+                                        let err = v
+                                            .get("error")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("Unknown synthesis error");
+                                        (format!("Any-chip synthesis failed: {err}"), true, Vec::new())
+                                    }
+                                } else {
+                                    let stderr = String::from_utf8_lossy(&out.stderr);
+                                    (
+                                        format!("Any-chip synthesis failed: {stdout} {stderr}").trim().to_string(),
+                                        true,
+                                        Vec::new(),
+                                    )
+                                }
+                            }
+                            Ok(Err(e)) => (format!("Failed to launch synthesize_chip.py: {e}"), true, Vec::new()),
+                            Err(e) => (format!("Any-chip synthesis task panic: {e}"), true, Vec::new()),
+                        }
+                    }
+                }
+            }
+        }
+        "jac__ui_set_editor_theme" => {
+            let scheme = args.get("scheme").and_then(|x| x.as_str()).unwrap_or("Tokyo Night").to_string();
+            emit(tx, wake, UiEvent::SetCodeScheme(scheme.clone()));
+            (format!("Switched code editor color scheme to {scheme}"), false, Vec::new())
+        }
+        "jac__sim_control" => {
+            let action = args.get("action").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let arg = args.get("arg").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let code = args.get("code").and_then(|x| x.as_str()).map(|s| s.to_string());
+            if action.is_empty() {
+                ("Missing required 'action' parameter for jac__sim_control".into(), true, Vec::new())
+            } else {
+                active_toolkits.insert("sim".into());
+                emit(
+                    tx,
+                    wake,
+                    UiEvent::SimControl {
+                        action: action.clone(),
+                        arg: arg.clone(),
+                        code,
+                    },
+                );
+                let detail = arg.map(|a| format!(" ({a})")).unwrap_or_default();
+                (format!("Executed Simulator action: {action}{detail}"), false, Vec::new())
+            }
+        }
+        "jac__read_file" => {
+            let p = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            let full = resolve_path(cwd, p);
+            let full_c = full.clone();
+            let res = tokio::task::spawn_blocking(move || -> std::io::Result<(String, bool)> {
+                use std::io::Read;
+                let file = std::fs::File::open(&full_c)?;
+                let mut buf = Vec::new();
+                let limit = MAX_READ_FILE_BYTES + 1;
+                file.take(limit).read_to_end(&mut buf)?;
+                let truncated = (buf.len() as u64) > MAX_READ_FILE_BYTES;
+                if truncated {
+                    buf.truncate(MAX_READ_FILE_BYTES as usize);
+                }
+                Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
+            })
+            .await;
+            match res {
+                Ok(Ok((txt, truncated))) => {
+                    let mut out: String = txt.chars().take(MAX_TOOL_OUTPUT_CHARS).collect();
+                    if truncated {
+                        out.push_str("\n...[file exceeded 256 KB read cap]");
+                    }
+                    (out, false, Vec::new())
+                }
+                Ok(Err(e)) => (format!("Read failed ({}): {e}", full.display()), true, Vec::new()),
+                Err(e) => (format!("Read task panic ({}): {e}", full.display()), true, Vec::new()),
+            }
+        }
+        "jac__write_file" => {
+            let p = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            let content = args.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            let full = resolve_path(cwd, p);
+            if let Some(parent) = full.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(&full, content) {
+                Ok(_) => (format!("Wrote {} bytes to {}", content.len(), full.display()), false, Vec::new()),
+                Err(e) => (format!("Write failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__list_dir" => {
+            let p = args.get("path").and_then(|x| x.as_str()).unwrap_or(cwd);
+            let full = resolve_path(cwd, p);
+            match std::fs::read_dir(&full) {
+                Ok(rd) => {
+                    let mut rows = Vec::new();
+                    for ent in rd.flatten().take(120) {
+                        let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                        rows.push(format!("{}{}", ent.file_name().to_string_lossy(), if is_dir { "/" } else { "" }));
+                    }
+                    rows.sort();
+                    (rows.join("\n"), false, Vec::new())
+                }
+                Err(e) => (format!("List dir failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__run_shell" => {
+            let cmd_str = args.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let dir = cwd.to_string();
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = tokio::process::Command::new("powershell.exe");
+                c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd_str]);
+                c.creation_flags(0x08000000);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let shell = if Path::new("/bin/zsh").is_file() { "/bin/zsh" } else { "/bin/sh" };
+                let mut c = tokio::process::Command::new(shell);
+                c.args(["-lc", &cmd_str]);
+                let cur_path = std::env::var("PATH").unwrap_or_default();
+                c.env("PATH", format!("/opt/homebrew/bin:/usr/local/bin:{cur_path}"));
+                c
+            };
+            cmd.current_dir(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+
+            match cmd.spawn() {
+                Err(e) => (format!("Shell error: {e}"), true, Vec::new()),
+                Ok(mut child) => {
+                    if let Some(pid) = child.id() {
+                        crate::job::assign_to_global_job(pid);
+                    }
+                    let stdout_pipe = child.stdout.take();
+                    let stderr_pipe = child.stderr.take();
+                    let read_stdout = tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        if let Some(s) = stdout_pipe {
+                            use tokio::io::AsyncReadExt;
+                            let _ = s.take(512 * 1024).read_to_end(&mut buf).await;
+                        }
+                        buf
+                    });
+                    let read_stderr = tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        if let Some(s) = stderr_pipe {
+                            use tokio::io::AsyncReadExt;
+                            let _ = s.take(512 * 1024).read_to_end(&mut buf).await;
+                        }
+                        buf
+                    });
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = wait_abort(abort) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            Err("Command aborted by user".to_string())
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(120)) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            Err("Shell command timed out after 120s".to_string())
+                        }
+                        st = child.wait() => {
+                            st.map_err(|e| format!("Shell wait error: {e}"))
+                        }
+                    };
+                    match wait_res {
+                        Err(msg) => {
+                            read_stdout.abort();
+                            read_stderr.abort();
+                            (msg, true, Vec::new())
+                        }
+                        Ok(status) => {
+                            let stdout_bytes = read_stdout.await.unwrap_or_default();
+                            let stderr_bytes = read_stderr.await.unwrap_or_default();
+                            let mut out = String::from_utf8_lossy(&stdout_bytes).to_string();
+                            let err = String::from_utf8_lossy(&stderr_bytes);
+                            if !err.trim().is_empty() {
+                                out.push_str("\n[stderr]\n");
+                                out.push_str(&err);
+                            }
+                            let mut clipped: String = out.chars().take(16000).collect();
+                            if clipped.trim().is_empty() {
+                                clipped = format!(
+                                    "(command exited with code {} and produced no output)",
+                                    status.code().unwrap_or(-1)
+                                );
+                            }
+                            (clipped, !status.success(), Vec::new())
+                        }
+                    }
+                }
+            }
+        }
+        "jac__recall" => {
+            let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+            (storage::search_recall(q, 10), false, Vec::new())
+        }
+        "jac__pcb_state" => {
+            if args.get("reset").and_then(|x| x.as_bool()).unwrap_or(false) {
+                match call_pcb_rpc(http, "reset", json!({})).await {
+                    Ok(_) => {
+                        emit(tx, wake, UiEvent::PcbUpdated);
+                        ("Cleared schematic and PCB session.".into(), false, Vec::new())
+                    }
+                    Err(e) => (format!("PCB reset failed: {e}"), true, Vec::new()),
+                }
+            } else {
+                match call_pcb_rpc(http, "get_context", json!({})).await {
+                    Ok(v) => {
+                        let ctx = v.get("context").and_then(|x| x.as_str()).unwrap_or("");
+                        (ctx.to_string(), false, Vec::new())
+                    }
+                    Err(e) => (format!("PCB state failed: {e}"), true, Vec::new()),
+                }
+            }
+        }
+        "jac__pcb_add_component" => {
+            let mut props = serde_json::Map::new();
+            for k in ["value", "footprint", "lcsc"] {
+                if let Some(val) = args.get(k).and_then(|x| x.as_str()) {
+                    props.insert(k.to_string(), Value::String(val.to_string()));
+                }
+            }
+            let rpc_args = json!({
+                "type": args.get("type").and_then(|x| x.as_str()).unwrap_or(""),
+                "x": args.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                "y": args.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                "rotation": args.get("rotation").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                "properties": if props.is_empty() { Value::Null } else { Value::Object(props) },
+            });
+            match call_pcb_rpc(http, "add_component", rpc_args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let comp = v.get("component").cloned().unwrap_or(Value::Null);
+                    let refdes = comp.get("ref").and_then(|x| x.as_str()).unwrap_or("?");
+                    let id = comp.get("id").and_then(|x| x.as_str()).unwrap_or("?");
+                    let ctype = comp.get("type").and_then(|x| x.as_str()).unwrap_or("?");
+                    let val = comp.get("properties").and_then(|p| p.get("value")).and_then(|x| x.as_str()).unwrap_or("");
+                    let lcsc = comp.get("properties").and_then(|p| p.get("lcsc")).and_then(|x| x.as_str()).unwrap_or("");
+                    (format!("Placed {refdes} (id={id}, type={ctype}, value={val}, lcsc={lcsc})"), false, Vec::new())
+                }
+                Err(e) => (format!("add_component failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_add_wire" => {
+            match call_pcb_rpc(http, "add_wire", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let net = v.get("wire").and_then(|w| w.get("net")).and_then(|x| x.as_str()).unwrap_or("?");
+                    let n_nets = v.get("n_nets").and_then(|x| x.as_u64()).unwrap_or(0);
+                    (format!("Connected wire on net \"{net}\" (total nets: {n_nets})"), false, Vec::new())
+                }
+                Err(e) => (format!("add_wire failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_remove_component" => {
+            match call_pcb_rpc(http, "remove_component", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let n = v.get("n_components").and_then(|x| x.as_u64()).unwrap_or(0);
+                    (format!("Removed component ({n} remaining)."), false, Vec::new())
+                }
+                Err(e) => (format!("remove_component failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_auto_layout" => {
+            let view = args.get("view").and_then(|x| x.as_str()).unwrap_or("both");
+            let mut msgs = Vec::new();
+            let mut had_err = false;
+            if view == "both" || view == "schematic" {
+                match call_pcb_rpc(http, "auto_place_sch", json!({})).await {
+                    Ok(v) => msgs.push(format!("Schematic placed ({} parts)", v.get("placed").and_then(|x| x.as_u64()).unwrap_or(0))),
+                    Err(e) => { had_err = true; msgs.push(format!("Schematic layout err: {e}")); }
+                }
+            }
+            if view == "both" || view == "pcb" {
+                match call_pcb_rpc(http, "auto_place_pcb", json!({})).await {
+                    Ok(v) => msgs.push(format!("PCB placed ({} parts)", v.get("placed").and_then(|x| x.as_u64()).unwrap_or(0))),
+                    Err(e) => { had_err = true; msgs.push(format!("PCB layout err: {e}")); }
+                }
+            }
+            if !had_err {
+                emit(tx, wake, UiEvent::PcbUpdated);
+            }
+            (msgs.join(" | "), had_err, Vec::new())
+        }
+        "jac__pcb_auto_route" => {
+            match call_pcb_rpc(http, "auto_route_all", json!({})).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let routed = v.get("routed").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let vias = v.get("n_vias").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let failed = v.get("failed").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let fail_str = if failed.is_empty() {
+                        "0 failed".to_string()
+                    } else {
+                        format!("{} failed: {}", failed.len(), serde_json::to_string(&failed).unwrap_or_default())
+                    };
+                    (format!("2-layer A* routed {routed} connections ({vias} vias, {fail_str})."), false, Vec::new())
+                }
+                Err(e) => (format!("auto_route_all failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_add_zone" => {
+            let rpc_args = json!({
+                "layer": args.get("layer").and_then(|x| x.as_i64()).unwrap_or(1),
+                "net": args.get("net").and_then(|x| x.as_str()).unwrap_or("GND"),
+            });
+            match call_pcb_rpc(http, "add_zone", rpc_args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let zid = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
+                    let lay = if args.get("layer").and_then(|x| x.as_i64()).unwrap_or(1) == 0 { "F.Cu" } else { "B.Cu" };
+                    let net = args.get("net").and_then(|x| x.as_str()).unwrap_or("GND");
+                    (format!("Added {net} copper pour ({zid}) on {lay}."), false, Vec::new())
+                }
+                Err(e) => (format!("add_zone failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_erc" => {
+            match call_pcb_rpc(http, "run_erc", json!({})).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
+                Err(e) => (format!("run_erc failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_kicad_drc" => {
+            match call_pcb_rpc(http, "run_kicad_drc", args).await {
+                Ok(v) => {
+                    let compact = json!({
+                        "kicad_version": v.get("kicad_version"),
+                        "errors": v.get("errors"),
+                        "warnings": v.get("warnings"),
+                        "unconnected": v.get("unconnected"),
+                        "summary_by_type": v.get("summary_by_type"),
+                        "pcb_path": v.get("pcb_path"),
+                        "violations": v.get("violations").and_then(|x| x.as_array()).map(|a| a.iter().take(15).cloned().collect::<Vec<_>>()),
+                        "unconnected_items": v.get("unconnected_items").and_then(|x| x.as_array()).map(|a| a.iter().take(15).cloned().collect::<Vec<_>>()),
+                    });
+                    (serde_json::to_string_pretty(&compact).unwrap_or_default(), false, Vec::new())
+                }
+                Err(e) => (format!("run_kicad_drc failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_export" => {
+            let fmt = args.get("format").and_then(|x| x.as_str()).unwrap_or("pcb").to_string();
+            let rpc_tool = match fmt.as_str() {
+                "schematic" => "export_kicad",
+                "bom" => "export_bom",
+                "render" => "render_board_png",
+                _ => "export_pcb",
+            };
+            match call_pcb_rpc(http, rpc_tool, args).await {
+                Ok(v) => {
+                    let mut imgs = Vec::new();
+                    if fmt == "render" {
+                        if let Some(p) = v.get("path").and_then(|x| x.as_str()) {
+                            imgs.push(p.to_string());
+                        }
+                    }
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), false, imgs)
+                }
+                Err(e) => (format!("PCB export ({fmt}) failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__sim_bench_to_pcb" => {
+            let sim_url = args.get("sim_url").and_then(|x| x.as_str()).unwrap_or("http://127.0.0.1:8080");
+            let auto_route = args.get("auto_route").and_then(|x| x.as_bool()).unwrap_or(true);
+            let add_gnd_pour = args.get("add_gnd_pour").and_then(|x| x.as_bool()).unwrap_or(true);
+            let run_drc = args.get("run_drc").and_then(|x| x.as_bool()).unwrap_or(true);
+            match import_sim_bench_to_pcb(http, sim_url, auto_route, add_gnd_pour, run_drc).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
+                Err(e) => (format!("sim_bench_to_pcb failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__verify_pcb_copper_in_sim" => {
+            let apply = args.get("apply_to_sim").and_then(|x| x.as_bool()).unwrap_or(true);
+            let restore = args.get("restore_sim").and_then(|x| x.as_bool()).unwrap_or(false);
+            let sim_url = args.get("sim_url").and_then(|x| x.as_str()).unwrap_or("http://127.0.0.1:8080");
+            let rpc_args = json!({
+                "apply_to_sim": apply,
+                "restore_sim": restore,
+                "sim_url": sim_url,
+            });
+            match call_pcb_rpc(http, "verify_copper_connectivity", rpc_args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
+                Err(e) => (format!("verify_copper_connectivity failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_import_kicad" => {
+            match call_pcb_rpc(http, "import_kicad_pcb", args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
+                Err(e) => (format!("import_kicad_pcb failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_checkpoint" => {
+            let act = args.get("action").and_then(|x| x.as_str()).unwrap_or("list").to_string();
+            let rpc = match act.as_str() {
+                "save" => "create_checkpoint",
+                "diff" => "diff_checkpoint",
+                "restore" => "restore_checkpoint",
+                _ => "list_checkpoints",
+            };
+            match call_pcb_rpc(http, rpc, args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
+                Err(e) => (format!("pcb checkpoint ({act}) failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_fab_pack" => {
+            if let Some(l) = args.get("layers").and_then(|x| x.as_u64()) {
+                let _ = call_pcb_rpc(http, "set_stackup", json!({"layers": l})).await;
+            }
+            match call_pcb_rpc(http, "export_fab_pack", args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
+                Err(e) => (format!("export_fab_pack failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_enclosure_check" => {
+            let rpc = if args.get("path").and_then(|x| x.as_str()).is_some() {
+                "load_enclosure_mesh"
+            } else {
+                "generate_enclosure_box"
+            };
+            match call_pcb_rpc(http, rpc, args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
+                Err(e) => (format!("enclosure check failed: {e}"), true, Vec::new()),
+            }
+        }
+        _ => (format!("Unknown tool: {name}"), true, Vec::new()),
+    }
+}
+
+/// Phase 1 HIL Bridge: Import the live Renode bare-chip bench system (:8080) directly into
+/// JAC's KiCad 10 Schematic & PCB server (:5051), mapping real KiCad 10 footprints, wiring all
+/// nets, auto-placing, pouring B.Cu GND, 2-layer A* routing, and running KiCad CLI DRC.
+pub async fn import_sim_bench_to_pcb(
+    http: &reqwest::Client,
+    sim_url: &str,
+    auto_route: bool,
+    add_gnd_pour: bool,
+    run_drc: bool,
+) -> std::result::Result<Value, String> {
+    let args = json!({
+        "sim_url": sim_url,
+        "auto_route": auto_route,
+        "add_gnd_pour": add_gnd_pour,
+        "run_drc": run_drc,
+    });
+    call_pcb_rpc(http, "import_from_sim_bench", args)
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+fn resolve_path(cwd: &str, p: &str) -> PathBuf {
+    let pb = PathBuf::from(p);
+    if pb.is_absolute() {
+        pb
+    } else {
+        Path::new(cwd).join(pb)
+    }
+}
+
+fn encode_image_for_http(raw: &str) -> String {
+    if raw.starts_with("data:") || raw.starts_with("http://") || raw.starts_with("https://") {
+        return raw.to_string();
+    }
+    let clean = raw
+        .strip_prefix("file:///")
+        .unwrap_or(raw)
+        .replace("%20", " ");
+    let p = Path::new(&clean);
+    if let Ok(dyn_img) = image::open(p) {
+        let rgb = dyn_img.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        let resized = if w.max(h) > 1536 {
+            let scale = 1536.0f32 / (w.max(h) as f32);
+            let nw = ((w as f32) * scale).round().max(1.0) as u32;
+            let nh = ((h as f32) * scale).round().max(1.0) as u32;
+            image::imageops::resize(&rgb, nw, nh, image::imageops::FilterType::Triangle)
+        } else {
+            rgb
+        };
+        let mut jpeg_buf = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, 82);
+        if enc
+            .encode(
+                resized.as_raw(),
+                resized.width(),
+                resized.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .is_ok()
+        {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
+            return format!("data:image/jpeg;base64,{b64}");
+        }
+    }
+    let Ok(bytes) = std::fs::read(p) else {
+        return raw.to_string();
+    };
+    let mime = match p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/png",
+    };
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    format!("data:{mime};base64,{b64}")
+}
+
+fn is_mutating_tool(name: &str, args: &Value) -> bool {
+    match name {
+        "jac__run_shell"
+        | "jac__write_file"
+        | "jac__desktop_act"
+        | "jac__drop_mcu_to_pcb"
+        | "jac__sim_bench_to_pcb"
+        | "jac__simulate_any_chip"
+        | "jac__pcb_add_component"
+        | "jac__pcb_add_wire"
+        | "jac__pcb_remove_component"
+        | "jac__pcb_auto_layout"
+        | "jac__pcb_auto_route"
+        | "jac__pcb_add_zone"
+        | "jac__pcb_import_kicad"
+        | "jac__pcb_fab_pack"
+        | "jac__pcb_export" => true,
+        "jac__pcb_state" => args.get("reset").and_then(|x| x.as_bool()).unwrap_or(false),
+        "jac__pcb_checkpoint" => matches!(
+            args.get("action").and_then(|x| x.as_str()).unwrap_or(""),
+            "save" | "restore"
+        ),
+        "jac__verify_pcb_copper_in_sim" => {
+            args.get("apply_to_sim").and_then(|x| x.as_bool()).unwrap_or(true)
+                || args.get("restore_sim").and_then(|x| x.as_bool()).unwrap_or(false)
+        }
+        "jac__sim_control" => matches!(
+            args.get("action").and_then(|x| x.as_str()).unwrap_or(""),
+            "set_code" | "build_flash"
+        ),
+        _ => false,
+    }
+}
+
+fn cap_tool_output(s: String, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s;
+    }
+    let mut clipped: String = s.chars().take(max_chars).collect();
+    clipped.push_str(&format!("\n...[output truncated to {max_chars} chars]"));
+    clipped
+}
+
+fn is_image_part(part: &Value) -> bool {
+    let pt = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    matches!(pt, "image_url" | "image" | "input_image")
+}
+
+fn prune_old_images(messages: &mut [Value], keep_latest: usize) {
+    let mut kept = 0usize;
+    for msg in messages.iter_mut().rev() {
+        if let Some(parts) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
+            for part in parts.iter_mut().rev() {
+                if is_image_part(part) {
+                    if kept < keep_latest {
+                        kept += 1;
+                    } else {
+                        *part = json!({
+                            "type": "text",
+                            "text": "[earlier screenshot pruned to save context]"
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_tool_args_strict(raw: &str) -> std::result::Result<(Value, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((json!({}), "{}".to_string()));
+    }
+    let stripped = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .split_once('\n')
+            .map(|(_, body)| body)
+            .unwrap_or(rest);
+        after_lang
+            .trim()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
+        return Ok((json!({}), "{}".to_string()));
+    }
+    let val: Value = serde_json::from_str(stripped).map_err(|e| format!("Invalid JSON: {e}"))?;
+    if !val.is_object() {
+        return Err("Tool arguments must be a JSON object".to_string());
+    }
+    let canonical = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+    Ok((val, canonical))
+}
+
+#[derive(Default)]
+pub(crate) struct SseLineDecoder {
+    buf: Vec<u8>,
+}
+
+impl SseLineDecoder {
+    pub(crate) fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut raw = self.buf.drain(..=pos).collect::<Vec<u8>>();
+            if raw.last() == Some(&b'\n') {
+                raw.pop();
+            }
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+            lines.push(String::from_utf8_lossy(&raw).into_owned());
+        }
+        lines
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let mut raw = std::mem::take(&mut self.buf);
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        Some(String::from_utf8_lossy(&raw).into_owned())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EffortTarget<'a> {
+    None,
+    Strata(&'a EffortMode),
+    OpenRouter(&'a EffortMode),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turn(
+    cfg: JacConfig,
+    strata: Arc<AsyncMutex<Option<StrataRuntime>>>,
+    strata_http: Arc<AsyncMutex<Option<StrataHttpRuntime>>>,
+    strata_in_flight: Arc<AtomicUsize>,
+    mcp: Arc<McpManager>,
+    history: Arc<AsyncMutex<Vec<Value>>>,
+    abort: Arc<AtomicBool>,
+    turn_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    http: reqwest::Client,
+    tx: Sender<UiEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    prompt: String,
+    images: Vec<String>,
+    cwd: String,
+    model_id: String,
+    effort: EffortMode,
+    permission: PermissionMode,
+    open_panels: Vec<PanelId>,
+) {
+    emit(&tx, &wake, UiEvent::StreamStart);
+
+    let is_strata = cfg.is_strata_model(&model_id);
+    let is_strata_http = cfg.is_strata_http_model(&model_id);
+
+    // Build user content
+    let user_content = if images.is_empty() {
+        Value::String(prompt.clone())
+    } else {
+        let mut parts = vec![json!({ "type": "text", "text": prompt })];
+        for img in &images {
+            let url = if is_strata {
+                img.clone()
+            } else {
+                encode_image_for_http(img)
+            };
+            parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+        }
+        Value::Array(parts)
+    };
+
+    let sys_prompt = system_prompt_for(&cfg, &cwd);
+    let mut convo = {
+        let mut h = history.lock().await;
+        if h.is_empty() {
+            h.push(json!({ "role": "system", "content": sys_prompt }));
+        } else if h[0].get("role").and_then(|r| r.as_str()) == Some("system") {
+            h[0]["content"] = Value::String(sys_prompt);
+        } else {
+            h.insert(0, json!({ "role": "system", "content": sys_prompt }));
+        }
+        h.push(json!({ "role": "user", "content": user_content }));
+        prune_old_images(&mut h, 2);
+        h.clone()
+    };
+
+    // Tab-scoped dynamic toolkits: auto-mount only open tabs' toolkits (plus jac__use_toolkit for on-demand loading)
+    let mut active_toolkits: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &open_panels {
+        if let Some(tk) = panel_toolkit_name(*p) {
+            active_toolkits.insert(tk.to_string());
+        }
+    }
+    let mcp_summary = mcp.server_summary().await;
+
+    let mut empty_nudges = 0;
+    let mut last_call_key: Option<(String, String)> = None;
+    let mut consecutive_dup_iters: usize = 0;
+
+    for _iter in 0..24 {
+        if abort.load(Ordering::Acquire) {
+            break;
+        }
+        prune_old_images(&mut convo, 2);
+        let mut all_tools = core_tools(&mcp_summary);
+        if active_toolkits.contains("pcb") || active_toolkits.contains("all") {
+            all_tools.extend(pcb_toolkit_tools());
+        }
+        if active_toolkits.contains("sim") || active_toolkits.contains("all") {
+            all_tools.extend(sim_toolkit_tools());
+        }
+        all_tools.extend(mcp.tools_for_toolkits(&active_toolkits).await);
+        let oa_tools: Vec<Value> = all_tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect();
+
+        let mut turn_thinking = String::new();
+        let mut turn_text = String::new();
+        let mut turn_calls: Vec<(String, String, String)> = Vec::new();
+        let turn_tools = if empty_nudges > 0 || consecutive_dup_iters >= 2 {
+            Vec::new()
+        } else {
+            oa_tools
+        };
+
+        let step_res: Result<()> = if is_strata_http {
+            let cfg_path = PathBuf::from(model_id.strip_prefix("local:").unwrap_or(&model_id));
+            let launch_info: Result<(u16, String)> = {
+                let mut guard = strata_http.lock().await;
+                let mut shut_down_old = false;
+                let existing = match guard.as_mut() {
+                    Some(rt) => {
+                        if rt.is_alive() && rt.matches_config(&cfg_path) {
+                            rt.last_used = std::time::Instant::now();
+                            Some((rt.port, rt.model_name.clone()))
+                        } else {
+                            rt.shutdown();
+                            *guard = None;
+                            shut_down_old = true;
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(info) = existing {
+                    Ok(info)
+                } else {
+                    // Only hand off ComfyUI VRAM and shut down native Strata when actually launching
+                    if cfg.comfy_vram_handoff {
+                        if let Err(e) = free_comfy_vram(&http, &cfg.comfy_url).await {
+                            Err(e)
+                        } else {
+                            if let Some(mut old) = strata.lock().await.take() {
+                                old.shutdown();
+                            }
+                            if shut_down_old {
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            }
+                            let cfg_c = cfg.clone();
+                            let cp_c = cfg_path.clone();
+                            match tokio::task::spawn_blocking(move || StrataHttpRuntime::launch(&cp_c, &cfg_c)).await {
+                                Ok(Ok(rt)) => {
+                                    let info = (rt.port, rt.model_name.clone());
+                                    *guard = Some(rt);
+                                    emit(
+                                        &tx,
+                                        &wake,
+                                        UiEvent::StrataState {
+                                            loaded: true,
+                                            active_effort: Some(effort.as_str().into()),
+                                            tok_s: None,
+                                        },
+                                    );
+                                    Ok(info)
+                                }
+                                Ok(Err(e)) => Err(e),
+                                Err(e) => Err(anyhow!("Strata HTTP join error: {e}")),
+                            }
+                        }
+                    } else {
+                        if let Some(mut old) = strata.lock().await.take() {
+                            old.shutdown();
+                        }
+                        if shut_down_old {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                        }
+                        let cfg_c = cfg.clone();
+                        let cp_c = cfg_path.clone();
+                        match tokio::task::spawn_blocking(move || StrataHttpRuntime::launch(&cp_c, &cfg_c)).await {
+                            Ok(Ok(rt)) => {
+                                let info = (rt.port, rt.model_name.clone());
+                                *guard = Some(rt);
+                                emit(
+                                    &tx,
+                                    &wake,
+                                    UiEvent::StrataState {
+                                        loaded: true,
+                                        active_effort: Some(effort.as_str().into()),
+                                        tok_s: None,
+                                    },
+                                );
+                                Ok(info)
+                            }
+                            Ok(Err(e)) => Err(e),
+                            Err(e) => Err(anyhow!("Strata HTTP join error: {e}")),
+                        }
+                    }
+                }
+            };
+
+            match launch_info {
+                Err(e) => Err(e),
+                Ok((port, model_name)) => {
+                    let _in_flight = InFlightGuard::enter(&strata_in_flight);
+                    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+                    let res = stream_openai_compat(
+                        &http,
+                        &url,
+                        None,
+                        &model_name,
+                        &convo,
+                        &turn_tools,
+                        &abort,
+                        &tx,
+                        &wake,
+                        &mut turn_thinking,
+                        &mut turn_text,
+                        &mut turn_calls,
+                        EffortTarget::Strata(&effort),
+                    )
+                    .await;
+                    if let Some(ref mut rt) = *strata_http.lock().await {
+                        rt.last_used = std::time::Instant::now();
+                    }
+                    res
+                }
+            }
+        } else if is_strata {
+            let need_launch = {
+                let mut guard = strata.lock().await;
+                match guard.as_mut() {
+                    Some(rt) => !rt.is_alive(),
+                    None => true,
+                }
+            };
+            let preflight = if need_launch {
+                if cfg.comfy_vram_handoff {
+                    free_comfy_vram(&http, &cfg.comfy_url).await
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            };
+            if let Err(e) = preflight {
+                Err(e)
+            } else {
+                if need_launch {
+                    if let Some(mut old) = strata_http.lock().await.take() {
+                        old.shutdown();
+                    }
+                }
+                let strata_c = strata.clone();
+                let cfg_c = cfg.clone();
+                let convo_c = convo.clone();
+                let tools_c = turn_tools.clone();
+                let prompt_c = prompt.clone();
+                let abort_c = abort.clone();
+                let tx_c = tx.clone();
+                let wake_c = wake.clone();
+
+                let res = tokio::task::spawn_blocking(
+                    move || -> Result<(String, String, Vec<(String, String, String)>)> {
+                        let mut guard = strata_c.blocking_lock();
+                        let alive = match guard.as_mut() {
+                            Some(rt) => rt.is_alive(),
+                            None => false,
+                        };
+                        if !alive {
+                            *guard = None;
+                            let rt = StrataRuntime::launch(&cfg_c)?;
+                            *guard = Some(rt);
+                            emit(
+                                &tx_c,
+                                &wake_c,
+                                UiEvent::StrataState {
+                                    loaded: true,
+                                    active_effort: Some(effort.as_str().into()),
+                                    tok_s: None,
+                                },
+                            );
+                        }
+                        let Some(rt) = guard.as_mut() else {
+                            return Err(anyhow!("Strata runtime unavailable after launch"));
+                        };
+                        let mut acc_thinking = String::new();
+                        let mut acc_text = String::new();
+                        let mut acc_calls = Vec::new();
+                        let mut in_think = false;
+                        rt.generate(
+                            &convo_c,
+                            &tools_c,
+                            effort,
+                            &prompt_c,
+                            16384,
+                            0.6,
+                            &abort_c,
+                            |delta| match delta {
+                                StrataDelta::Thinking(t) => {
+                                    in_think = true;
+                                    acc_thinking.push_str(&t);
+                                    emit(&tx_c, &wake_c, UiEvent::ThinkingDelta(t));
+                                }
+                                StrataDelta::Text(t) => {
+                                    if in_think {
+                                        in_think = false;
+                                        emit(&tx_c, &wake_c, UiEvent::ThinkingEnd);
+                                    }
+                                    acc_text.push_str(&t);
+                                    emit(&tx_c, &wake_c, UiEvent::TextDelta(t));
+                                }
+                                StrataDelta::ToolCall { id, name, arguments } => {
+                                    if in_think {
+                                        in_think = false;
+                                        emit(&tx_c, &wake_c, UiEvent::ThinkingEnd);
+                                    }
+                                    acc_calls.push((id, name, arguments));
+                                }
+                                StrataDelta::Done { tok_s, .. } => {
+                                    if in_think {
+                                        in_think = false;
+                                        emit(&tx_c, &wake_c, UiEvent::ThinkingEnd);
+                                    }
+                                    emit(
+                                        &tx_c,
+                                        &wake_c,
+                                        UiEvent::StrataState {
+                                            loaded: true,
+                                            active_effort: Some(effort.as_str().into()),
+                                            tok_s: Some(tok_s),
+                                        },
+                                    );
+                                }
+                            },
+                        )?;
+                        Ok((acc_thinking, acc_text, acc_calls))
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(Ok((th, t, c))) => {
+                        turn_thinking = th;
+                        turn_text = t;
+                        turn_calls = c;
+                        Ok(())
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(anyhow!("Strata worker join error: {e}")),
+                }
+            }
+        } else if let Some(lm_model) = model_id.strip_prefix("lmstudio:") {
+            stream_openai_compat(
+                &http,
+                "http://127.0.0.1:1234/v1/chat/completions",
+                None,
+                lm_model,
+                &convo,
+                &turn_tools,
+                &abort,
+                &tx,
+                &wake,
+                &mut turn_thinking,
+                &mut turn_text,
+                &mut turn_calls,
+                EffortTarget::None,
+            )
+            .await
+        } else if let Some(mlx_model) = model_id.strip_prefix("mlx:") {
+            stream_openai_compat(
+                &http,
+                "http://127.0.0.1:8080/v1/chat/completions",
+                None,
+                mlx_model,
+                &convo,
+                &turn_tools,
+                &abort,
+                &tx,
+                &wake,
+                &mut turn_thinking,
+                &mut turn_text,
+                &mut turn_calls,
+                EffortTarget::None,
+            )
+            .await
+        } else if let Some(ollama_model) = model_id.strip_prefix("ollama:") {
+            stream_openai_compat(
+                &http,
+                "http://127.0.0.1:11434/v1/chat/completions",
+                None,
+                ollama_model,
+                &convo,
+                &turn_tools,
+                &abort,
+                &tx,
+                &wake,
+                &mut turn_thinking,
+                &mut turn_text,
+                &mut turn_calls,
+                EffortTarget::None,
+            )
+            .await
+        } else {
+            let or_model = model_id.strip_prefix("or:").unwrap_or(&model_id);
+            let key = cfg.openrouter_api_key.trim();
+            if key.is_empty() {
+                Err(anyhow!("No OpenRouter API key set (open Settings or select a local model)."))
+            } else {
+                stream_openai_compat(
+                    &http,
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    Some(key),
+                    or_model,
+                    &convo,
+                    &turn_tools,
+                    &abort,
+                    &tx,
+                    &wake,
+                    &mut turn_thinking,
+                    &mut turn_text,
+                    &mut turn_calls,
+                    EffortTarget::OpenRouter(&effort),
+                )
+                .await
+            }
+        };
+
+        if let Err(e) = step_res {
+            emit(&tx, &wake, UiEvent::StreamError(e.to_string()));
+            break;
+        }
+
+        if abort.load(Ordering::Acquire) {
+            if !turn_text.is_empty() {
+                convo.push(json!({ "role": "assistant", "content": turn_text }));
+            }
+            break;
+        }
+
+        if turn_calls.is_empty() {
+            if turn_text.trim().is_empty() && empty_nudges < 1 && !abort.load(Ordering::Acquire) {
+                empty_nudges += 1;
+                convo.push(json!({
+                    "role": "user",
+                    "content": "Your previous turn produced no visible reply or tool call. Answer the user directly now."
+                }));
+                continue;
+            }
+            convo.push(json!({ "role": "assistant", "content": turn_text }));
+            break;
+        }
+
+        // Parse & normalize tool-call JSON BEFORE persisting assistant tool_calls to convo
+        let mut parsed_calls: Vec<(String, String, String, std::result::Result<(Value, String), String>)> =
+            Vec::with_capacity(turn_calls.len());
+        let mut tc_json: Vec<Value> = Vec::with_capacity(turn_calls.len());
+        for (id, name, raw_args) in turn_calls {
+            let parsed = parse_tool_args_strict(&raw_args);
+            let stored_args = match &parsed {
+                Ok((_, canonical)) => canonical.clone(),
+                Err(_) => "{}".to_string(),
+            };
+            tc_json.push(json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": stored_args }
+            }));
+            parsed_calls.push((id, name, raw_args, parsed));
+        }
+
+        let mut assistant_msg = json!({
+            "role": "assistant",
+            "content": if turn_text.is_empty() { Value::Null } else { Value::String(turn_text) },
+            "tool_calls": tc_json,
+        });
+        if !turn_thinking.trim().is_empty() {
+            assistant_msg["reasoning_content"] = Value::String(turn_thinking);
+        }
+        convo.push(assistant_msg);
+
+        let is_openrouter = !is_strata
+            && !is_strata_http
+            && !model_id.starts_with("lmstudio:")
+            && !model_id.starts_with("mlx:")
+            && !model_id.starts_with("ollama:");
+        let supports_tool_vision = is_strata
+            || is_strata_http
+            || model_id.starts_with("lmstudio:")
+            || model_id.starts_with("mlx:")
+            || is_openrouter;
+
+        let mut followup_vision_parts: Vec<Value> = Vec::new();
+        let mut all_dups_this_iter = !parsed_calls.is_empty();
+        for (id, name, raw_args, parsed_res) in parsed_calls {
+            if abort.load(Ordering::Acquire) {
+                convo.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "name": name,
+                    "content": "Tool execution aborted by user."
+                }));
+                continue;
+            }
+
+            let (args_val, args_canonical, parse_err_opt) = match parsed_res {
+                Ok((val, canon)) => (val, canon, None),
+                Err(err_msg) => (json!({}), "{}".to_string(), Some(err_msg)),
+            };
+
+            let summary = args_val
+                .get("action")
+                .or_else(|| args_val.get("window"))
+                .or_else(|| args_val.get("path"))
+                .or_else(|| args_val.get("command"))
+                .or_else(|| args_val.get("panel"))
+                .or_else(|| args_val.get("query"))
+                .or_else(|| args_val.get("mode"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            emit(
+                &tx,
+                &wake,
+                UiEvent::ToolUse {
+                    id: id.clone(),
+                    name: name.clone(),
+                    summary,
+                    args_json: if parse_err_opt.is_some() { raw_args.clone() } else { args_canonical.clone() },
+                },
+            );
+
+            let (raw_out, is_err, tool_imgs) = if let Some(perr) = parse_err_opt {
+                all_dups_this_iter = false;
+                (
+                    format!(
+                        "Malformed JSON arguments for tool `{name}` ({perr}). Retry with a valid JSON object."
+                    ),
+                    true,
+                    Vec::new(),
+                )
+            } else if permission == PermissionMode::Plan && is_mutating_tool(&name, &args_val) {
+                all_dups_this_iter = false;
+                (
+                    format!(
+                        "[Plan mode] Blocked mutating tool `{name}` because JAC is currently in Plan (read-only) mode. Present your proposed plan to the user or use read-only inspection tools instead."
+                    ),
+                    true,
+                    Vec::new(),
+                )
+            } else {
+                let mutating = is_mutating_tool(&name, &args_val);
+                let never_block_action = name == "jac__desktop_act"
+                    && matches!(
+                        args_val.get("action").and_then(|x| x.as_str()).unwrap_or(""),
+                        "hotkey" | "scroll" | "wait"
+                    );
+                let call_key = (name.clone(), args_canonical.clone());
+                let block_dup = !mutating
+                    && !never_block_action
+                    && last_call_key.as_ref() == Some(&call_key);
+
+                if block_dup {
+                    (
+                        "[Loop guard] Duplicate consecutive read-only tool call blocked: you just ran this exact tool with identical arguments. Do NOT repeat it — try a different approach or answer the user with what you already observed.".to_string(),
+                        true,
+                        Vec::new(),
+                    )
+                } else {
+                    all_dups_this_iter = false;
+                    if mutating || never_block_action {
+                        last_call_key = None;
+                    } else {
+                        last_call_key = Some(call_key);
+                    }
+                    execute_tool(
+                        &name,
+                        args_val,
+                        &cwd,
+                        &http,
+                        &mcp,
+                        &mut active_toolkits,
+                        &abort,
+                        &tx,
+                        &wake,
+                    )
+                    .await
+                }
+            };
+
+            let out = cap_tool_output(raw_out, MAX_TOOL_OUTPUT_CHARS);
+            emit(
+                &tx,
+                &wake,
+                UiEvent::ToolResult {
+                    id: id.clone(),
+                    content: out.clone(),
+                    is_error: is_err,
+                },
+            );
+
+            let content = if !tool_imgs.is_empty() && supports_tool_vision {
+                if is_openrouter {
+                    // OpenRouter / Anthropic reject image_url inside role:"tool"; attach in a follow-up user msg.
+                    for u in tool_imgs {
+                        let img_url = encode_image_for_http(&u);
+                        followup_vision_parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": img_url }
+                        }));
+                    }
+                    Value::String(out)
+                } else {
+                    let mut parts = vec![json!({ "type": "text", "text": out })];
+                    for u in tool_imgs {
+                        let img_url = if is_strata { u } else { encode_image_for_http(&u) };
+                        parts.push(json!({ "type": "image_url", "image_url": { "url": img_url } }));
+                    }
+                    Value::Array(parts)
+                }
+            } else {
+                Value::String(out)
+            };
+            convo.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "name": name,
+                "content": content,
+            }));
+        }
+
+        if !followup_vision_parts.is_empty() {
+            let mut user_parts = vec![json!({
+                "type": "text",
+                "text": "Attached screenshot(s) captured by the preceding tool call(s)."
+            })];
+            user_parts.extend(followup_vision_parts);
+            convo.push(json!({
+                "role": "user",
+                "content": user_parts
+            }));
+        }
+
+        if all_dups_this_iter {
+            consecutive_dup_iters += 1;
+        } else {
+            consecutive_dup_iters = 0;
+        }
+    }
+
+    // Never leave conversation history ending on a dangling role:"tool" message
+    if convo
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str())
+        == Some("tool")
+    {
+        let notice = if abort.load(Ordering::Acquire) {
+            "[Stopped by user]"
+        } else {
+            "[Reached max tool steps]"
+        };
+        if !abort.load(Ordering::Acquire) {
+            emit(&tx, &wake, UiEvent::TextDelta(format!("\n{notice}")));
+        }
+        convo.push(json!({ "role": "assistant", "content": notice }));
+    }
+
+    // Strip reasoning_content and prune old images before persisting to long-term history
+    prune_old_images(&mut convo, 2);
+    for m in &mut convo {
+        if let Some(obj) = m.as_object_mut() {
+            obj.remove("reasoning_content");
+        }
+    }
+    if turn_gen.load(Ordering::Acquire) == my_gen {
+        *history.lock().await = convo;
+        emit(&tx, &wake, UiEvent::StreamDone);
+        refresh_credits(&http, &cfg, &tx, &wake).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_openai_compat(
+    http: &reqwest::Client,
+    url: &str,
+    bearer: Option<&str>,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    abort: &Arc<AtomicBool>,
+    tx: &Sender<UiEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    out_thinking: &mut String,
+    out_text: &mut String,
+    out_calls: &mut Vec<(String, String, String)>,
+    effort_target: EffortTarget<'_>,
+) -> Result<()> {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+    });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+    }
+    match effort_target {
+        EffortTarget::Strata(eff) => match eff {
+            EffortMode::None => {
+                body["reasoning_effort"] = Value::String("none".into());
+                body["enable_thinking"] = Value::Bool(false);
+            }
+            EffortMode::Auto => {
+                body["reasoning_effort"] = Value::String("auto".into());
+            }
+            other => {
+                body["reasoning_effort"] = Value::String(other.as_str().into());
+            }
+        },
+        EffortTarget::OpenRouter(eff) => match eff {
+            EffortMode::Auto => {}
+            EffortMode::None => {
+                body["reasoning"] = json!({ "effort": "none" });
+            }
+            EffortMode::Low => {
+                body["reasoning"] = json!({ "effort": "low" });
+            }
+            EffortMode::Medium => {
+                body["reasoning"] = json!({ "effort": "medium" });
+            }
+            EffortMode::High | EffortMode::Max => {
+                body["reasoning"] = json!({ "effort": "high" });
+            }
+        },
+        EffortTarget::None => {}
+    }
+
+    let mut req = http.post(url).json(&body);
+    if let Some(k) = bearer {
+        req = req.bearer_auth(k);
+    }
+    let resp = tokio::select! {
+        biased;
+        _ = wait_abort(abort) => return Ok(()),
+        r = req.send() => r?,
+    };
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let err = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("HTTP {code}: {}", err.chars().take(300).collect::<String>()));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut decoder = SseLineDecoder::new();
+    let mut partial_calls: std::collections::BTreeMap<usize, (String, String, String)> =
+        std::collections::BTreeMap::new();
+    let mut last_tc_idx: Option<usize> = None;
+    let mut next_tc_idx: usize = 0;
+    let mut in_think = false;
+    let mut first_tok_t: Option<std::time::Instant> = None;
+    let mut delta_chunks: usize = 0;
+    let mut aborted = false;
+
+    let process_line = |line: &str,
+                            in_think: &mut bool,
+                            first_tok_t: &mut Option<std::time::Instant>,
+                            delta_chunks: &mut usize,
+                            out_thinking: &mut String,
+                            out_text: &mut String,
+                            partial_calls: &mut std::collections::BTreeMap<usize, (String, String, String)>,
+                            last_tc_idx: &mut Option<usize>,
+                            next_tc_idx: &mut usize|
+     -> Result<()> {
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            // Also check for non-SSE raw JSON error body (e.g. OpenRouter streaming error)
+            if trimmed.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    if let Some(err) = v.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| err.to_string());
+                        return Err(anyhow!("API error: {msg}"));
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let data = data.trim();
+        if data == "[DONE]" || data.is_empty() {
+            return Ok(());
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return Ok(());
+        };
+        if let Some(err) = v.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            return Err(anyhow!("Stream error: {msg}"));
+        }
+        let Some(delta) = v
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+        else {
+            return Ok(());
+        };
+        if let Some(r) = delta
+            .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .and_then(|x| x.as_str())
+        {
+            if !r.is_empty() {
+                if first_tok_t.is_none() {
+                    *first_tok_t = Some(std::time::Instant::now());
+                }
+                *delta_chunks += 1;
+                *in_think = true;
+                out_thinking.push_str(r);
+                emit(tx, wake, UiEvent::ThinkingDelta(r.to_string()));
+            }
+        }
+        if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+            if !c.is_empty() {
+                if first_tok_t.is_none() {
+                    *first_tok_t = Some(std::time::Instant::now());
+                }
+                *delta_chunks += 1;
+                if *in_think {
+                    *in_think = false;
+                    emit(tx, wake, UiEvent::ThinkingEnd);
+                }
+                out_text.push_str(c);
+                emit(tx, wake, UiEvent::TextDelta(c.to_string()));
+            }
+        }
+        if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+            if first_tok_t.is_none() {
+                *first_tok_t = Some(std::time::Instant::now());
+            }
+            if *in_think {
+                *in_think = false;
+                emit(tx, wake, UiEvent::ThinkingEnd);
+            }
+            *delta_chunks += 1;
+            for tc in tcs {
+                let tc_id = tc
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty());
+                let idx = if let Some(i) = tc.get("index").and_then(|x| x.as_u64()) {
+                    let i = i as usize;
+                    *next_tc_idx = (*next_tc_idx).max(i + 1);
+                    *last_tc_idx = Some(i);
+                    i
+                } else if tc_id.is_some() {
+                    let i = *next_tc_idx;
+                    *next_tc_idx += 1;
+                    *last_tc_idx = Some(i);
+                    i
+                } else {
+                    match *last_tc_idx {
+                        Some(i) => i,
+                        None => {
+                            let i = *next_tc_idx;
+                            *next_tc_idx += 1;
+                            *last_tc_idx = Some(i);
+                            i
+                        }
+                    }
+                };
+                let entry = partial_calls.entry(idx).or_insert_with(|| {
+                    (
+                        format!("call_{}", uuid::Uuid::new_v4().simple()),
+                        String::new(),
+                        String::new(),
+                    )
+                });
+                if let Some(id) = tc_id {
+                    entry.0 = id.to_string();
+                }
+                if let Some(f) = tc.get("function") {
+                    if let Some(n) = f.get("name").and_then(|x| x.as_str()) {
+                        if !n.is_empty() && entry.1 != n {
+                            entry.1.push_str(n);
+                        }
+                    }
+                    if let Some(a) = f.get("arguments").and_then(|x| x.as_str()) {
+                        entry.2.push_str(a);
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = wait_abort(abort) => {
+                aborted = true;
+                break;
+            }
+            c = stream.next() => c,
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        let bytes = chunk?;
+        for line in decoder.push_bytes(&bytes) {
+            process_line(
+                &line,
+                &mut in_think,
+                &mut first_tok_t,
+                &mut delta_chunks,
+                out_thinking,
+                out_text,
+                &mut partial_calls,
+                &mut last_tc_idx,
+                &mut next_tc_idx,
+            )?;
+        }
+    }
+
+    if !aborted {
+        if let Some(tail) = decoder.finish() {
+            process_line(
+                &tail,
+                &mut in_think,
+                &mut first_tok_t,
+                &mut delta_chunks,
+                out_thinking,
+                out_text,
+                &mut partial_calls,
+                &mut last_tc_idx,
+                &mut next_tc_idx,
+            )?;
+        }
+    }
+
+    if in_think {
+        emit(tx, wake, UiEvent::ThinkingEnd);
+    }
+
+    // Bail immediately on abort BEFORE flushing partial_calls so half-streamed tools never run
+    if aborted || abort.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    if let (EffortTarget::Strata(eff), Some(t0)) = (effort_target, first_tok_t) {
+        let secs = t0.elapsed().as_secs_f32().max(0.02);
+        emit(
+            tx,
+            wake,
+            UiEvent::StrataState {
+                loaded: true,
+                active_effort: Some(eff.as_str().into()),
+                tok_s: Some(delta_chunks as f32 / secs),
+            },
+        );
+    }
+    for (_, tc) in partial_calls {
+        if !tc.1.is_empty() {
+            out_calls.push(tc);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_line_decoder_handles_split_multibyte_utf8_and_eof_residual() {
+        let mut dec = SseLineDecoder::new();
+        let line1 = "data: {\"delta\":{\"content\":\"Sleep 20 µA 🚀 日本語\"}}\r\n";
+        let line2 = "data: {\"delta\":{\"content\":\"tail-no-newline\"}}";
+        let full = format!("{line1}{line2}");
+        let bytes = full.as_bytes();
+
+        // Feed byte-by-byte so every multi-byte UTF-8 sequence is split across chunks!
+        let mut collected = Vec::new();
+        for b in bytes {
+            collected.extend(dec.push_bytes(&[*b]));
+        }
+        if let Some(rem) = dec.finish() {
+            collected.push(rem);
+        }
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0], "data: {\"delta\":{\"content\":\"Sleep 20 µA 🚀 日本語\"}}");
+        assert!(!collected[0].contains('\u{FFFD}'));
+        assert_eq!(collected[1], line2);
+    }
+
+    #[test]
+    fn parse_tool_args_strict_normalizes_and_rejects_malformed_json() {
+        let (v, canon) = parse_tool_args_strict("  {\"path\": \"Cargo.toml\"} ").unwrap();
+        assert_eq!(v["path"], "Cargo.toml");
+        assert_eq!(canon, "{\"path\":\"Cargo.toml\"}");
+
+        let (v_empty, canon_empty) = parse_tool_args_strict("   ").unwrap();
+        assert_eq!(v_empty, json!({}));
+        assert_eq!(canon_empty, "{}");
+
+        let (v_fenced, _) = parse_tool_args_strict("```json\n{\"a\": 1}\n```").unwrap();
+        assert_eq!(v_fenced["a"], 1);
+
+        assert!(parse_tool_args_strict("{\"path\": \"unterminated").is_err());
+        assert!(parse_tool_args_strict("[1, 2, 3]").is_err());
+    }
+
+    #[test]
+    fn prune_old_images_keeps_only_latest_two() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA"}}]}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BBB"}}]}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,CCC"}}]}),
+        ];
+        prune_old_images(&mut msgs, 2);
+        assert_eq!(msgs[0]["content"][0]["type"], "text");
+        assert_eq!(msgs[1]["content"][0]["type"], "image_url");
+        assert_eq!(msgs[2]["content"][0]["type"], "image_url");
+    }
+}

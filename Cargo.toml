@@ -1,0 +1,76 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jac-core",
+    "crates/jac-ui",
+    "crates/jac-panels",
+    "crates/jac-app",
+]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2021"
+authors = ["JAC"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+dirs = "5.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif"] }
+base64 = "0.22"
+regex = "1.11"
+roxmltree = "0.19"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+walkdir = "2.5"
+rfd = "0.15"
+open = "5.3"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "persistence"] }
+egui = "0.31"
+egui_dock = "0.16"
+egui_extras = { version = "0.31", features = ["all_loaders"] }
+syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
+pulldown-cmark = "0.12"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+minijinja = { version = "2.7", features = ["json"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+rustfft = "6.2"
+hound = "3.5"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Accessibility",
+    "Win32_System_Com",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Media_Ocr",
+    "Data_Pdf",
+    "Graphics_Imaging",
+    "Storage",
+    "Storage_Streams",
+    "Globalization",
+    "Foundation_Collections",
+] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = true

@@ -1,0 +1,27 @@
+[package]
+name = "jac-panels"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jac-core = { path = "../jac-core" }
+jac-ui = { path = "../jac-ui" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+image.workspace = true
+base64.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+crossbeam-channel.workspace = true
+walkdir.workspace = true
+rfd.workspace = true
+open.workspace = true
+rodio.workspace = true
+rustfft.workspace = true
+hound.workspace = true

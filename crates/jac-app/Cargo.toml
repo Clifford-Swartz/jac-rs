@@ -1,0 +1,25 @@
+[package]
+name = "jac-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "jac-rs"
+path = "src/main.rs"
+
+[dependencies]
+jac-core = { path = "../jac-core" }
+jac-ui = { path = "../jac-ui" }
+jac-panels = { path = "../jac-panels" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_dock.workspace = true
+egui_extras.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true

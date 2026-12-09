@@ -1,0 +1,5 @@
+/target/
+/.playwright-mcp/
+*.log
+*.pdb
+.DS_Store
