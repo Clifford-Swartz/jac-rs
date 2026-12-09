@@ -1,0 +1,102 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0)"
+        required: true
+        default: "v0.4.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build jac-rs release binary
+        run: cargo build --release --bin jac-rs
+
+      - name: Package Windows exe and zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item target/release/jac-rs.exe dist/JAC-Windows-x64.exe
+          Copy-Item target/release/jac-rs.exe dist/pkg/jac-rs.exe
+          if (Test-Path assets/icon.ico) {
+            New-Item -ItemType Directory -Force -Path dist/pkg/assets | Out-Null
+            Copy-Item assets/icon.ico dist/pkg/assets/icon.ico
+          }
+          Compress-Archive -Path dist/pkg/* -DestinationPath dist/JAC-Windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/JAC-Windows-x64.exe
+            dist/JAC-Windows-x64.zip
+
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build JAC.app bundle
+        run: bash scripts/build_macos_app.sh
+
+      - name: Package JAC.app zip
+        run: ditto -c -k --sequesterRsrc --keepParent dist/JAC.app dist/JAC-macOS-AppleSilicon.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/JAC-macOS-AppleSilicon.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: JAC ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## Pre-Built Desktop Downloads
+
+            ### Windows (x64)
+            - Download **`JAC-Windows-x64.exe`** (standalone) or **`JAC-Windows-x64.zip`** (includes app icon).
+            - On first launch, if Windows SmartScreen prompts, click **More info** → **Run anyway** (binary is unsigned).
+
+            ### macOS (Apple Silicon — M1/M2/M3/M4)
+            - Download **`JAC-macOS-AppleSilicon.zip`**, unzip, and drag **`JAC.app`** into `/Applications`.
+            - Since the app is ad-hoc signed (not Apple-notarized), clear the quarantine flag once before first launch:
+              ```bash
+              xattr -cr /Applications/JAC.app
+              ```
+          files: |
+            release-assets/JAC-Windows-x64.exe
+            release-assets/JAC-Windows-x64.zip
+            release-assets/JAC-macOS-AppleSilicon.zip
