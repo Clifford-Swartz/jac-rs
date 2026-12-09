@@ -328,6 +328,7 @@ struct JacApp {
     // Localhost automation bridge (127.0.0.1:5055) + Outbound Remote Gateway (jaccode.org)
     ctrl_rx: crossbeam_channel::Receiver<RemoteCmd>,
     relay: RelayBridgeHandle,
+    taskbar_icon: jac_core::win_native::TaskbarIconAnimator,
     state_snap: Arc<RwLock<serde_json::Value>>,
     last_snap: Instant,
     snap_dirty: bool,
@@ -419,6 +420,7 @@ impl JacApp {
             cross_probe_ref: None,
             ctrl_rx,
             relay,
+            taskbar_icon: jac_core::win_native::TaskbarIconAnimator::new(APP_ICON_PNG),
             state_snap,
             last_snap: Instant::now() - Duration::from_secs(5),
             snap_dirty: true,
@@ -2509,6 +2511,11 @@ impl eframe::App for JacApp {
                     });
                 ctx.request_repaint_after(Duration::from_millis(60));
             }
+        }
+
+        // 7. Animated orbital Windows taskbar icon while streaming/thinking (parks cleanly at 12 o'clock when idle)
+        if self.taskbar_icon.tick(self.chat.streaming) {
+            ctx.request_repaint_after(Duration::from_millis(75));
         }
 
         // Crisp 1px outer border when un-maximized
