@@ -1144,12 +1144,58 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
             }),
         },
         ToolDecl {
+            name: "jac__pcb_build_circuit".into(),
+            description: "Build or extend an entire schematic & PCB in ONE batch call: add multiple components and connect all wires/nets at once (optionally resetting, auto-placing, adding B.Cu GND pour, and auto-routing). STRONGLY preferred over calling add_component / add_wire one by one! Built-in types & pins: esp32 [3V3, EN, GPIO0, GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GND, TX, RX, USB_D+, USB_D-], ldo_3v3 (AMS1117-3.3 SOT-223) [VIN, GND, VOUT], usb_c [VBUS, GND, CC1, CC2, D+, D-], resistor [1, 2], capacitor [1, 2], cap_polar [+, -], inductor [1, 2], led [A, K], diode [A, K], npn [B, C, E], pnp [B, C, E], connector_2pin [1, 2], button [1, 2], pot [1, 2, 3], 555 [GND, TRIG, OUT, RESET, CTRL, THRES, DISCH, VCC], ic_generic [1..6], vcc/gnd/3v3 [1].".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "reset": { "type": "boolean", "description": "If true, clear the board before building (default false)." },
+                    "components": {
+                        "type": "array",
+                        "description": "Components to place. Each entry: {type, ref (optional e.g. 'U1'/'R1'), value, footprint, lcsc}.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string" },
+                                "ref": { "type": "string" },
+                                "value": { "type": "string" },
+                                "footprint": { "type": "string" },
+                                "lcsc": { "type": "string" }
+                            },
+                            "required": ["type"]
+                        }
+                    },
+                    "wires": {
+                        "type": "array",
+                        "description": "Nets/wires to connect. Each entry: {from_comp, from_pin, to_comp, to_pin, net} (or shorthand from='U1.3V3', to='C1.1', net='3V3').",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "from_comp": { "type": "string" },
+                                "from_pin": { "type": "string" },
+                                "to_comp": { "type": "string" },
+                                "to_pin": { "type": "string" },
+                                "from": { "type": "string" },
+                                "to": { "type": "string" },
+                                "net": { "type": "string" }
+                            }
+                        }
+                    },
+                    "auto_layout": { "type": "boolean", "description": "Auto-place schematic + PCB after wiring (default true)." },
+                    "add_gnd_pour": { "type": "boolean", "description": "Add B.Cu GND copper pour plane (default false)." },
+                    "auto_route": { "type": "boolean", "description": "Run 2-layer A* autorouter after placement (default false)." }
+                },
+                "required": ["components"]
+            }),
+        },
+        ToolDecl {
             name: "jac__pcb_add_component".into(),
-            description: "Place a component on the schematic & PCB. Built-in types: resistor, capacitor, cap_polar, inductor, led, diode, npn, pnp, ic_generic, 555, esp32, connector_2pin, usb_c, vcc, gnd, 3v3.".into(),
+            description: "Place a single component on the schematic & PCB and return its ref and exact pin names. For multi-part circuits, prefer jac__pcb_build_circuit! Built-in types: resistor, capacitor, cap_polar, inductor, led, diode, npn, pnp, ic_generic, 555, esp32, ldo_3v3, connector_2pin, button, pot, usb_c, vcc, gnd, 3v3.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "type": { "type": "string" },
+                    "ref": { "type": "string", "description": "Optional explicit ref designator (e.g. 'U2', 'R1')." },
                     "value": { "type": "string" },
                     "footprint": { "type": "string" },
                     "lcsc": { "type": "string" },
@@ -2124,8 +2170,9 @@ async fn execute_tool(
                     }
                     if let Some(home) = dirs::home_dir() {
                         cands.push(home.join("Desktop").join("Projects").join("Peripheral Pretender"));
-                        cands.push(home.join("Projects").join("peripheral-pretender"));
                     }
+                    cands.push(PathBuf::from(r"C:\Users\Black Mamba\Desktop\Projects\Peripheral Pretender"));
+                    cands.push(PathBuf::from(r"E:\pp-wt\jac-renode"));
                     cands
                         .into_iter()
                         .find(|p| p.join("scripts").join("synthesize_chip.py").is_file())
@@ -2316,6 +2363,8 @@ async fn execute_tool(
             let dir = cwd.to_string();
             #[cfg(windows)]
             let mut cmd = {
+                // Keep normal native-command stderr (e.g. python unittest, git, cargo) clean
+                // without PowerShell 5.1 wrapping it in NativeCommandError stack traces.
                 let wrapped = format!(
                     "$ErrorActionPreference = 'Continue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {cmd_str}"
                 );
@@ -2458,6 +2507,7 @@ async fn execute_tool(
             }
             let rpc_args = json!({
                 "type": args.get("type").and_then(|x| x.as_str()).unwrap_or(""),
+                "ref": args.get("ref").and_then(|x| x.as_str()),
                 "x": args.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0),
                 "y": args.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0),
                 "rotation": args.get("rotation").and_then(|x| x.as_f64()).unwrap_or(0.0),
@@ -2472,9 +2522,77 @@ async fn execute_tool(
                     let ctype = comp.get("type").and_then(|x| x.as_str()).unwrap_or("?");
                     let val = comp.get("properties").and_then(|p| p.get("value")).and_then(|x| x.as_str()).unwrap_or("");
                     let lcsc = comp.get("properties").and_then(|p| p.get("lcsc")).and_then(|x| x.as_str()).unwrap_or("");
-                    (format!("Placed {refdes} (id={id}, type={ctype}, value={val}, lcsc={lcsc})"), false, Vec::new())
+                    let pins = v
+                        .get("pins")
+                        .and_then(|x| x.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|p| p.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    (format!("Placed {refdes} (id={id}, type={ctype}, value={val}, lcsc={lcsc}, pins=[{pins}])"), false, Vec::new())
                 }
                 Err(e) => (format!("add_component failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_build_circuit" => {
+            match call_pcb_rpc(http, "build_circuit", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let placed = v.get("placed").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let wires_added = v.get("wires_added").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let n_nets = v.get("n_nets").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let comp_errs = v.get("comp_errors").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let wire_errs = v.get("wire_errors").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                    let mut lines = vec![format!(
+                        "Built circuit: {} parts placed, {} wires connected ({} nets).",
+                        placed.len(),
+                        wires_added,
+                        n_nets
+                    )];
+                    for p in &placed {
+                        let r = p.get("ref").and_then(|x| x.as_str()).unwrap_or("?");
+                        let t = p.get("type").and_then(|x| x.as_str()).unwrap_or("?");
+                        let val = p.get("value").and_then(|x| x.as_str()).unwrap_or("");
+                        let lcsc = p.get("lcsc").and_then(|x| x.as_str()).unwrap_or("");
+                        let pins = p
+                            .get("pins")
+                            .and_then(|x| x.as_array())
+                            .map(|a| a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+                            .unwrap_or_default();
+                        lines.push(format!("  {r} ({t}, {val}, lcsc={lcsc}) pins=[{pins}]"));
+                    }
+                    if let Some(rt) = v.get("route").filter(|x| !x.is_null()) {
+                        let routed = rt.get("routed").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let vias = rt.get("n_vias").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let failed = rt.get("failed").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        lines.push(format!(
+                            "Auto-route: {routed} connections, {vias} vias, {} failed{}",
+                            failed.len(),
+                            if failed.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", serde_json::to_string(&failed).unwrap_or_default())
+                            }
+                        ));
+                    }
+                    if let Some(erc) = v.get("erc") {
+                        let errs = erc.get("errors").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let warns = erc.get("warnings").and_then(|x| x.as_u64()).unwrap_or(0);
+                        lines.push(format!("ERC: {errs} errors, {warns} warnings."));
+                    }
+                    if !comp_errs.is_empty() {
+                        lines.push(format!("Component errors: {}", serde_json::to_string(&comp_errs).unwrap_or_default()));
+                    }
+                    if !wire_errs.is_empty() {
+                        lines.push(format!("Wire errors: {}", serde_json::to_string(&wire_errs).unwrap_or_default()));
+                    }
+                    let has_err = !comp_errs.is_empty() || !wire_errs.is_empty();
+                    (lines.join("\n"), has_err, Vec::new())
+                }
+                Err(e) => (format!("build_circuit failed: {e}"), true, Vec::new()),
             }
         }
         "jac__pcb_add_wire" => {
@@ -2774,6 +2892,80 @@ fn encode_image_for_http(raw: &str) -> String {
     format!("data:{mime};base64,{b64}")
 }
 
+fn summarize_tool_call(name: &str, args: &Value) -> String {
+    match name {
+        "jac__pcb_add_wire" => {
+            let fc = args.get("from_comp").and_then(|x| x.as_str()).unwrap_or("");
+            let fp = args.get("from_pin").and_then(|x| x.as_str()).unwrap_or("");
+            let tc = args.get("to_comp").and_then(|x| x.as_str()).unwrap_or("");
+            let tp = args.get("to_pin").and_then(|x| x.as_str()).unwrap_or("");
+            let net = args.get("net").and_then(|x| x.as_str()).unwrap_or("");
+            if !fc.is_empty() && !tc.is_empty() {
+                if !net.is_empty() {
+                    format!("{fc}.{fp} -> {tc}.{tp} ({net})")
+                } else {
+                    format!("{fc}.{fp} -> {tc}.{tp}")
+                }
+            } else {
+                net.to_string()
+            }
+        }
+        "jac__pcb_add_component" => {
+            let ctype = args.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            let val = args.get("value").and_then(|x| x.as_str()).unwrap_or("");
+            let r = args.get("ref").and_then(|x| x.as_str()).unwrap_or("");
+            match (r.is_empty(), val.is_empty()) {
+                (false, false) => format!("{r}: {ctype} ({val})"),
+                (false, true) => format!("{r}: {ctype}"),
+                (true, false) => format!("{ctype} ({val})"),
+                (true, true) => ctype.to_string(),
+            }
+        }
+        "jac__pcb_build_circuit" => {
+            let nc = args.get("components").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+            let nw = args.get("wires").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+            let route = args.get("auto_route").and_then(|x| x.as_bool()).unwrap_or(false);
+            if route {
+                format!("{nc} parts, {nw} wires, route")
+            } else {
+                format!("{nc} parts, {nw} wires")
+            }
+        }
+        "jac__pcb_auto_layout" => args.get("view").and_then(|x| x.as_str()).unwrap_or("both").to_string(),
+        "jac__pcb_add_zone" => {
+            let net = args.get("net").and_then(|x| x.as_str()).unwrap_or("GND");
+            let lay = if args.get("layer").and_then(|x| x.as_i64()).unwrap_or(1) == 0 { "F.Cu" } else { "B.Cu" };
+            format!("{net} on {lay}")
+        }
+        "jac__pcb_export" => args.get("format").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        "jac__pcb_view_3d" => {
+            if args.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true) {
+                args.get("side").and_then(|x| x.as_str()).unwrap_or("iso").to_string()
+            } else {
+                "2D".to_string()
+            }
+        }
+        "jac__pcb_remove_component" => args.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        "jac__pcb_state" => if args.get("reset").and_then(|x| x.as_bool()).unwrap_or(false) {
+            "reset".to_string()
+        } else {
+            "inspect".to_string()
+        },
+        _ => args
+            .get("action")
+            .or_else(|| args.get("window"))
+            .or_else(|| args.get("path"))
+            .or_else(|| args.get("command"))
+            .or_else(|| args.get("panel"))
+            .or_else(|| args.get("query"))
+            .or_else(|| args.get("mode"))
+            .or_else(|| args.get("device"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
+}
+
 fn is_mutating_tool(name: &str, args: &Value) -> bool {
     match name {
         "jac__run_shell"
@@ -2782,6 +2974,7 @@ fn is_mutating_tool(name: &str, args: &Value) -> bool {
         | "jac__drop_mcu_to_pcb"
         | "jac__sim_bench_to_pcb"
         | "jac__simulate_any_chip"
+        | "jac__pcb_build_circuit"
         | "jac__pcb_add_component"
         | "jac__pcb_add_wire"
         | "jac__pcb_remove_component"
@@ -3021,7 +3214,7 @@ async fn run_turn(
     let mut last_call_key: Option<(String, String)> = None;
     let mut consecutive_dup_iters: usize = 0;
 
-    for _iter in 0..24 {
+    for _iter in 0..48 {
         if abort.load(Ordering::Acquire) {
             break;
         }
@@ -3484,17 +3677,7 @@ async fn run_turn(
                 Err(err_msg) => (json!({}), "{}".to_string(), Some(err_msg)),
             };
 
-            let summary = args_val
-                .get("action")
-                .or_else(|| args_val.get("window"))
-                .or_else(|| args_val.get("path"))
-                .or_else(|| args_val.get("command"))
-                .or_else(|| args_val.get("panel"))
-                .or_else(|| args_val.get("query"))
-                .or_else(|| args_val.get("mode"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
+            let summary = summarize_tool_call(&name, &args_val);
             emit(
                 &tx,
                 &wake,
@@ -4049,5 +4232,30 @@ mod tests {
         assert_eq!(msgs[0]["content"][0]["type"], "text");
         assert_eq!(msgs[1]["content"][0]["type"], "image_url");
         assert_eq!(msgs[2]["content"][0]["type"], "image_url");
+    }
+
+    #[test]
+    fn summarize_tool_call_formats_pcb_cards_cleanly() {
+        assert_eq!(
+            summarize_tool_call(
+                "jac__pcb_add_wire",
+                &json!({"from_comp": "U1", "from_pin": "3V3", "to_comp": "C1", "to_pin": "1", "net": "3V3"})
+            ),
+            "U1.3V3 -> C1.1 (3V3)"
+        );
+        assert_eq!(
+            summarize_tool_call(
+                "jac__pcb_build_circuit",
+                &json!({"components": [{"type": "esp32"}, {"type": "ldo_3v3"}], "wires": [{"from": "U2.VOUT", "to": "U1.3V3"}], "auto_route": true})
+            ),
+            "2 parts, 1 wires, route"
+        );
+        assert_eq!(
+            summarize_tool_call(
+                "jac__pcb_add_component",
+                &json!({"type": "ldo_3v3", "ref": "U2", "value": "AMS1117-3.3"})
+            ),
+            "U2: ldo_3v3 (AMS1117-3.3)"
+        );
     }
 }
