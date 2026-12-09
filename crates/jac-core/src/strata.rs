@@ -1441,7 +1441,7 @@ impl StrataHttpRuntime {
             cmd.arg("--fit")
                 .arg("on")
                 .arg("--fit-target")
-                .arg("768")
+                .arg("1024")
                 .arg("--fit-ctx")
                 .arg(ctx_size.to_string())
                 .arg("--load-mode")
@@ -1454,6 +1454,12 @@ impl StrataHttpRuntime {
         let has_mmproj = find_sibling_mmproj(gguf_path).is_some();
         if let Some(mmproj) = find_sibling_mmproj(gguf_path) {
             cmd.arg("--mmproj").arg(mmproj);
+            // Keep vision projector on CPU for discrete GPUs so mmproj (~1.4 GB with clip buffers)
+            // never overflows VRAM after --fit sizes the LLM; still <1s per image on modern CPUs.
+            #[cfg(not(target_os = "macos"))]
+            {
+                cmd.arg("--no-mmproj-offload");
+            }
         }
 
         #[cfg(windows)]
