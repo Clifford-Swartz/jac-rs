@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "=== [1/4] Checking Apple Silicon toolchain ==="
+echo "=== [1/4] Checking macOS toolchain ==="
 uname -m
 if ! command -v cargo >/dev/null 2>&1; then
   echo "ERROR: Rust/cargo not found. Install via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
@@ -19,8 +19,14 @@ if ! command -v llama-server >/dev/null 2>&1; then
   echo "      Install Apple Silicon Metal engine via: brew install llama.cpp"
 fi
 
-echo "=== [2/4] Compiling jac-rs (release, Apple Silicon native CPU tuning) ==="
-RUSTFLAGS="-C target-cpu=native" cargo build --release --bin jac-rs
+echo "=== [2/4] Compiling jac-rs (release) ==="
+if [ -n "${JAC_RUSTFLAGS:-}" ]; then
+  RUSTFLAGS="$JAC_RUSTFLAGS" cargo build --release --bin jac-rs
+elif [ "$(uname -m)" = "arm64" ]; then
+  RUSTFLAGS="-C target-cpu=apple-m1" cargo build --release --bin jac-rs
+else
+  cargo build --release --bin jac-rs
+fi
 
 APP_DIR="$ROOT/dist/JAC.app"
 rm -rf "$APP_DIR"
@@ -28,6 +34,10 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$ROOT/target/release/jac-rs" "$APP_DIR/Contents/MacOS/jac-rs"
 chmod +x "$APP_DIR/Contents/MacOS/jac-rs"
+
+if [ -f "$ROOT/assets/icon.ico" ]; then
+  cp "$ROOT/assets/icon.ico" "$APP_DIR/Contents/Resources/icon.ico"
+fi
 
 echo "=== [3/4] Writing Retina + Privacy Info.plist ==="
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
@@ -62,6 +72,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+if command -v codesign >/dev/null 2>&1; then
+  echo "=== Ad-hoc signing JAC.app ==="
+  codesign --force --deep --sign - "$APP_DIR"
+fi
 
 echo "=== [4/4] Creating ~/.jac/models drop folder ==="
 mkdir -p "$HOME/.jac/models"
