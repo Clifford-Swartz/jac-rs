@@ -1150,7 +1150,7 @@ pub fn desktop_observe(out_png: &Path, window_query: Option<&str>, include_som: 
         .arg(out_png)
         .status()
         .map_err(|e| anyhow!("screencapture failed: {e}"))?;
-    if !st.success() {
+    if !st.status.success() {
         return Err(anyhow!(
             "macOS screencapture failed — grant Screen Recording permission in System Settings -> Privacy & Security"
         ));
@@ -1251,7 +1251,7 @@ pub fn desktop_crop(out_png: &Path, x: i32, y: i32, w: u32, h: u32) -> Result<(S
         .arg(out_png)
         .status()
         .map_err(|e| anyhow!("screencapture crop failed: {e}"))?;
-    if !st.success() {
+    if !st.status.success() {
         return Err(anyhow!("macOS screencapture region crop failed"));
     }
     let img = image::open(out_png)?.to_rgba8();
@@ -1283,7 +1283,7 @@ fn mac_run_cgevent(swift_body: &str) -> Result<()> {
             child.wait_with_output()
         })
         .map_err(|e| anyhow!("macOS CGEvent dispatch failed: {e}"))?;
-    if !st.success() {
+    if !st.status.success() {
         let err = String::from_utf8_lossy(&st.stderr);
         return Err(anyhow!("macOS CGEvent error: {}", err.chars().take(240).collect::<String>()));
     }
@@ -1392,7 +1392,7 @@ pub fn desktop_act(args: &serde_json::Value) -> Result<String> {
             let st = std::process::Command::new("/usr/bin/osascript")
                 .args(["-l", "JavaScript", "-e", &script])
                 .status()?;
-            if !st.success() {
+            if !st.status.success() {
                 return Err(anyhow!("macOS keystroke failed — check Accessibility permission"));
             }
             format!("Typed {} characters", txt.chars().count())
@@ -1442,7 +1442,7 @@ pub fn desktop_act(args: &serde_json::Value) -> Result<String> {
             let st = std::process::Command::new("/usr/bin/osascript")
                 .args(["-l", "JavaScript", "-e", &script])
                 .status()?;
-            if !st.success() {
+            if !st.status.success() {
                 return Err(anyhow!("macOS hotkey failed — check Accessibility permission"));
             }
             format!("Pressed hotkey {}", keys.join("+"))
@@ -1751,7 +1751,7 @@ pub fn capture_screen_jpeg(max_width: u32, quality: u8) -> Result<ScreenFrameJpe
         .arg(&tmp)
         .status()
         .map_err(|e| anyhow!("screencapture failed: {e}"))?;
-    if !st.success() {
+    if !st.status.success() {
         return Err(anyhow!("macOS screencapture failed — check Screen Recording permission"));
     }
     let raw = image::open(&tmp)?.to_rgba8();
