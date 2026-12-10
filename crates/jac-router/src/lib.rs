@@ -32,6 +32,9 @@ pub struct RouteRequest {
     pub grid_w: f64,
     #[serde(default)]
     pub in2_signal: bool,
+    /// Optional surgical shove mode: route ONLY these nets against `existing_tracks`.
+    #[serde(default)]
+    pub route_only_nets: Vec<String>,
 }
 
 fn default_grid() -> f64 {
@@ -54,6 +57,9 @@ pub struct PadIn {
     pub npth: bool,
     pub cx: f64,
     pub cy: f64,
+    /// SMD pad layer: 0 = F.Cu (default), 1 = B.Cu (double-sided SMT!)
+    #[serde(default)]
+    pub side: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -580,7 +586,7 @@ fn stub_clear(
     let exact_inf = half_w + clr_w.max(2.54);
     let npth_inf = half_w + clr_w.max(4.6);
     for p in foreign_pads {
-        if layer != 0 && !(p.thru || p.npth) {
+        if !(p.thru || p.npth) && layer != p.side {
             continue;
         }
         let pinf = if p.npth { npth_inf } else { exact_inf };
@@ -655,16 +661,17 @@ fn astar_route_nlayer(
     let n_layers = 4usize;
     let mut grid = Grid::new(board_bounds, grid_w, n_layers);
 
-    // 1) Foreign pads & NPTH holes
+    // 1) Foreign pads & NPTH holes (respects double-sided F.Cu=0 / B.Cu=1 SMD pads!)
     for p in foreign_pads {
         let (x1, y1, x2, y2) = (p.wx - p.hw, p.wy - p.hh, p.wx + p.hw, p.wy + p.hh);
         let t_inf = if p.npth { inf_npth_trk } else { inf_trk };
         let v_inf = if p.npth { inf_npth_via } else { inf_via };
-        grid.mark_box_layer(0, x1, y1, x2, y2, t_inf);
         if p.thru || p.npth {
-            for lay in 1..n_layers {
+            for lay in 0..n_layers {
                 grid.mark_box_layer(lay, x1, y1, x2, y2, t_inf);
             }
+        } else {
+            grid.mark_box_layer(p.side as usize, x1, y1, x2, y2, t_inf);
         }
         grid.mark_box_via(x1, y1, x2, y2, v_inf);
     }
@@ -731,15 +738,15 @@ fn astar_route_nlayer(
     let find_escapes = |pad: &PadIn| -> Vec<(i32, i32, u8, Vec<[f64; 2]>, Option<ViaInfo>)> {
         let (wx, wy) = (pad.wx, pad.wy);
         let pad_layers: Vec<u8> = if let Some(pl) = opts.prefer_layer {
-            if pad.thru {
+            if pad.thru || pad.side == pl {
                 vec![pl]
             } else {
-                vec![0]
+                vec![pad.side]
             }
         } else if pad.thru {
             opts.allowed_layers.clone()
         } else {
-            vec![0]
+            vec![pad.side]
         };
 
         let dx0 = wx - pad.cx;
@@ -1281,7 +1288,11 @@ fn stitch_pad_to_plane(
     };
 
     let stub_ok = |vx: f64, vy: f64| -> bool {
+        let slay = pad.side;
         for p in foreign_pads {
+            if !(p.thru || p.npth) && p.side != slay {
+                continue;
+            }
             let pinf = if p.npth { npth_inf } else { exact_inf };
             if seg_hits_box(
                 wx,
@@ -1302,7 +1313,7 @@ fn stitch_pad_to_plane(
             }
         }
         for s in foreign_segs {
-            if s.layer != 0 {
+            if s.layer != slay {
                 continue;
             }
             if seg_seg_dist(wx, wy, vx, vy, s.ax, s.ay, s.bx, s.by) < s.hw + exact_inf {
@@ -1332,7 +1343,7 @@ fn stitch_pad_to_plane(
                         ay: round3(wy),
                         bx: round3(vx),
                         by: round3(vy),
-                        layer: 0,
+                        layer: pad.side,
                     }],
                     vec![ViaOut {
                         x: round3(vx),
@@ -1646,6 +1657,11 @@ pub fn route_board(req: &RouteRequest) -> RouteResponse {
         }
     }
 
+    if !req.route_only_nets.is_empty() {
+        let only: HashSet<String> = req.route_only_nets.iter().map(|s| s.to_uppercase()).collect();
+        final_order.retain(|nn| only.contains(&nn.to_uppercase()));
+    }
+
     let sig_layers: Vec<u8> = if n_layers >= 4 {
         if req.in2_signal {
             vec![0, 1, 3]
@@ -1720,7 +1736,7 @@ pub fn route_board(req: &RouteRequest) -> RouteResponse {
                 let stitch_w = width_w.min(6.0);
 
                 for isl in isls {
-                    if isl.thru {
+                    if isl.thru || isl.side == pl {
                         plane_nodes.push(isl.clone());
                         continue;
                     }
@@ -2173,7 +2189,40 @@ mod tests {
             npth: false,
             cx: wx,
             cy: wy,
+            side: 0,
         }
+    }
+
+    #[test]
+    fn routes_double_sided_bcu_smt_and_shove_mode() {
+        let mut p_top = mk_pad("U1", "1", "SIG1", 100.0, 100.0, false);
+        p_top.side = 0;
+        let mut p_bot = mk_pad("C9", "1", "SIG1", 220.0, 100.0, false);
+        p_bot.side = 1;
+        let mut p_bot_g = mk_pad("C9", "2", "GND", 220.0, 140.0, false);
+        p_bot_g.side = 1;
+        let p_top_g = mk_pad("U1", "2", "GND", 100.0, 140.0, false);
+        let req = RouteRequest {
+            stackup_layers: 2,
+            board_bounds: [0.0, 0.0, 320.0, 240.0],
+            pads: vec![p_top, p_bot, p_bot_g, p_top_g],
+            keepouts: vec![],
+            nets: vec![
+                NetSpec { name: "SIG1".into(), width_w: 5.0, clr_w: 4.0, via_r_w: 6.0, is_power: false, is_gnd: false },
+                NetSpec { name: "GND".into(), width_w: 6.0, clr_w: 4.0, via_r_w: 6.0, is_power: true, is_gnd: true },
+            ],
+            zones: vec![ZoneSpec { net: "GND".into(), layer: 1 }],
+            diff_pairs: vec![],
+            existing_tracks: vec![],
+            grid_w: 5.0,
+            in2_signal: false,
+            route_only_nets: vec!["SIG1".into()],
+        };
+        let resp = route_board(&req);
+        assert!(resp.ok, "expected 0 failed links on double-sided B.Cu shove, got {:?}", resp.failed);
+        assert_eq!(resp.tracks.len(), 1, "surgical route_only_nets should route only SIG1");
+        assert!(resp.tracks[0].segs.iter().any(|s| s.layer == 1), "expected B.Cu segment hitting B.Cu pad");
+        assert!(resp.tracks[0].segs.iter().any(|s| s.layer == 0), "expected F.Cu segment hitting F.Cu pad");
     }
 
     #[test]
@@ -2222,6 +2271,7 @@ mod tests {
             existing_tracks: vec![],
             grid_w: 5.0,
             in2_signal: false,
+            route_only_nets: vec![],
         };
         let resp = route_board(&req);
         assert!(resp.ok, "expected 0 failed links, got {:?}", resp.failed);

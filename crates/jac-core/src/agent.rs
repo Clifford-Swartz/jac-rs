@@ -1291,6 +1291,70 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
             parameters: json!({ "type": "object", "properties": {} }),
         },
         ToolDecl {
+            name: "jac__pcb_ee_sanity_check".into(),
+            description: "Run Senior-EE pre-layout electrical math & sanity audit: buck/boost FB divider Vout math vs rail, LED forward current (mA), USB-C dual 5.1k CC1/CC2 pull-downs, I2C pull-up range, IC decoupling coverage, and 5V->3.3V GPIO overvoltage hazards.".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDecl {
+            name: "jac__pcb_flip_component".into(),
+            description: "Flip a component between F.Cu (top) and B.Cu (bottom) for double-sided SMT placement (mirrors pads and routes cleanly on B.Cu).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "comp": { "type": "string", "description": "Component ref (e.g. 'C3')." } },
+                "required": ["comp"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_add_split_zone".into(),
+            description: "Create two isolated split copper planes (e.g. DGND and AGND) on a copper layer separated by an isolation gap.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "net_a": { "type": "string", "description": "First plane net (default 'DGND')." },
+                    "net_b": { "type": "string", "description": "Second plane net (default 'AGND')." },
+                    "split_axis": { "type": "string", "enum": ["x", "y"], "description": "Split axis (default 'y')." },
+                    "split_frac": { "type": "number", "description": "Split fraction 0.15..0.85 (default 0.55)." },
+                    "gap_mm": { "type": "number", "description": "Isolation moat gap in mm (default 0.5)." },
+                    "layer": { "type": "integer", "description": "Layer ID (1=B.Cu, 2=In1.Cu, 3=In2.Cu)." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_add_board_cutout".into(),
+            description: "Add an internal Edge.Cuts rectangular cutout or slot (mm relative to board top-left).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x_mm": { "type": "number" }, "y_mm": { "type": "number" },
+                    "w_mm": { "type": "number" }, "h_mm": { "type": "number" }
+                },
+                "required": ["x_mm", "y_mm", "w_mm", "h_mm"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_shove_move".into(),
+            description: "Interactive push-and-shove move: move a component to (x_mm, y_mm) and surgically shove & reroute ONLY colliding tracks in <40ms via Rust jac-router while preserving untouched copper.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "comp": { "type": "string", "description": "Component ref (e.g. 'R3')." },
+                    "x_mm": { "type": "number" }, "y_mm": { "type": "number" }
+                },
+                "required": ["comp", "x_mm", "y_mm"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_sync_kicad_live".into(),
+            description: "Live two-way KiCad sync: 'push' JAC board to an open .kicad_pcb, 'pull' manual KiCad edits back into JAC, or 'auto' mtime-checked sync.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional .kicad_pcb file path." },
+                    "direction": { "type": "string", "enum": ["auto", "push", "pull"], "description": "Sync direction (default 'auto')." }
+                }
+            }),
+        },
+        ToolDecl {
             name: "jac__pcb_build_circuit".into(),
             description: "Build or extend an entire schematic & PCB in ONE batch call: add multiple components (built-ins OR ANY local KiCad 'Library:Symbol' ID from jac__pcb_search_library!) and connect all wires/nets at once (supporting pin numbers OR KiCad pin names like 'U3.SCK', 'U3.VDD'), plus Senior-EE auto-layout (MCU/LDO/buck hot-loop/crystal/inline ESD/USB-C), optional 2L or 4L stackup, M2/M3 mounting holes, 3x SMT fiducials, differential pairs, copper pours, and compiled Rust N-layer PathFinder autorouting. STRONGLY preferred over calling add_component / add_wire one by one! Built-in types & pins: esp32 [3V3, EN, GPIO0, GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GND, TX, RX, USB_D+, USB_D-], ldo_3v3 (AMS1117-3.3 SOT-223) [VIN, GND, VOUT], usb_c [VBUS, GND, CC1, CC2, D+, D-], resistor [1, 2], capacitor [1, 2], cap_polar [+, -], inductor [1, 2], led [A, K], diode [A, K], npn [B, C, E], pnp [B, C, E], connector_2pin [1, 2], button [1, 2], pot [1, 2, 3], mounting_hole_m3, mounting_hole_m2, 555 [GND, TRIG, OUT, RESET, CTRL, THRES, DISCH, VCC], ic_generic [1..6], vcc/gnd/3v3 [1].".into(),
             parameters: json!({
@@ -1341,6 +1405,8 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
                     "auto_layout": { "type": "boolean", "description": "Auto-place schematic + PCB with Senior-EE v8 optimizer (default true)." },
                     "mounting_holes": { "type": "string", "enum": ["M2", "M3"], "description": "Optional: add 4 corner M2 or M3 mounting holes clear of components & RF keepouts." },
                     "fiducials": { "type": "boolean", "description": "Add 3 asymmetric SMT fiducial markers in board corners (default false)." },
+                    "double_sided": { "type": "boolean", "description": "Flip small SMD decoupling caps onto B.Cu beneath ICs for high-density double-sided SMT (default false)." },
+                    "sw_pour": { "type": "boolean", "description": "Auto-generate wide high-current F.Cu copper pour on buck/boost SW nodes (default true)." },
                     "add_gnd_pour": { "type": "boolean", "description": "Add GND copper pour plane (B.Cu on 2L, In1.Cu+In2.Cu on 4L; default false)." },
                     "auto_route": { "type": "boolean", "description": "Run compiled Rust N-layer PathFinder + Diff-Pair autorouter after placement (default false)." }
                 },
@@ -2832,6 +2898,68 @@ async fn execute_tool(
                 Err(e) => (format!("run_kicad_erc failed: {e}"), true, Vec::new()),
             }
         }
+        "jac__pcb_ee_sanity_check" => {
+            match call_pcb_rpc(http, "ee_sanity_check", args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new()),
+                Err(e) => (format!("ee_sanity_check failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_flip_component" => {
+            match call_pcb_rpc(http, "flip_component", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("flip_component failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_add_split_zone" => {
+            match call_pcb_rpc(http, "add_split_zone", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("add_split_zone failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_add_board_cutout" => {
+            match call_pcb_rpc(http, "add_board_cutout", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("add_board_cutout failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_shove_move" => {
+            match call_pcb_rpc(http, "shove_move_component", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let summary = json!({
+                        "ok": v.get("ok"), "ref": v.get("ref"),
+                        "shoved_nets": v.get("shoved_nets"),
+                        "untouched_tracks": v.get("untouched_tracks"),
+                        "elapsed_ms": v.get("elapsed_ms"),
+                        "failed": v.get("failed"),
+                    });
+                    (serde_json::to_string_pretty(&summary).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("shove_move failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_sync_kicad_live" => {
+            match call_pcb_rpc(http, "sync_kicad_live", args).await {
+                Ok(v) => {
+                    if v.get("changed").and_then(|x| x.as_bool()).unwrap_or(false)
+                        || v.get("action").and_then(|x| x.as_str()) == Some("pulled")
+                    {
+                        emit(tx, wake, UiEvent::PcbUpdated);
+                    }
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("sync_kicad_live failed: {e}"), true, Vec::new()),
+            }
+        }
         "jac__pcb_build_circuit" => {
             match call_pcb_rpc(http, "build_circuit", args).await {
                 Ok(v) => {
@@ -2891,6 +3019,11 @@ async fn execute_tool(
                         let xings = pa.get("airwire_crossings").and_then(|x| x.as_u64()).unwrap_or(0);
                         let ww = pa.get("wrong_way_parts").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
                         lines.push(format!("Placement Audit: Grade {grade} (HPWL={hpwl:.1}mm, crossings={xings}, wrong_way={ww})"));
+                    }
+                    if let Some(ee) = v.get("ee_sanity") {
+                        if let Some(s) = ee.get("summary").and_then(|x| x.as_str()) {
+                            lines.push(s.to_string());
+                        }
                     }
                     if let Some(erc) = v.get("erc") {
                         let errs = erc.get("errors").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -3270,6 +3403,12 @@ fn summarize_tool_call(name: &str, args: &Value) -> String {
         "jac__pcb_add_fiducials" => format!("{}x fiducials", args.get("count").and_then(|x| x.as_i64()).unwrap_or(3)),
         "jac__pcb_lookup_lcsc_part" => args.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         "jac__pcb_run_kicad_erc" => "KiCad 9 ERC".to_string(),
+        "jac__pcb_ee_sanity_check" => "EE math & sanity".to_string(),
+        "jac__pcb_flip_component" => format!("flip {}", args.get("comp").and_then(|x| x.as_str()).unwrap_or("?")),
+        "jac__pcb_add_split_zone" => format!("{}/{}", args.get("net_a").and_then(|x| x.as_str()).unwrap_or("DGND"), args.get("net_b").and_then(|x| x.as_str()).unwrap_or("AGND")),
+        "jac__pcb_add_board_cutout" => "board cutout".to_string(),
+        "jac__pcb_shove_move" => format!("shove {}", args.get("comp").and_then(|x| x.as_str()).unwrap_or("?")),
+        "jac__pcb_sync_kicad_live" => args.get("direction").and_then(|x| x.as_str()).unwrap_or("auto").to_string(),
         "jac__pcb_build_circuit" => {
             let nc = args.get("components").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
             let nw = args.get("wires").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
@@ -3337,6 +3476,11 @@ fn is_mutating_tool(name: &str, args: &Value) -> bool {
         | "jac__pcb_set_board_constraints"
         | "jac__pcb_set_diff_pair"
         | "jac__pcb_add_fiducials"
+        | "jac__pcb_flip_component"
+        | "jac__pcb_add_split_zone"
+        | "jac__pcb_add_board_cutout"
+        | "jac__pcb_shove_move"
+        | "jac__pcb_sync_kicad_live"
         | "jac__pcb_add_zone"
         | "jac__pcb_import_kicad"
         | "jac__pcb_fab_pack"

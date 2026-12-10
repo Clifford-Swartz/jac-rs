@@ -228,6 +228,14 @@ pub struct CachedKicadDrc {
     pub violations: Vec<CachedKicadViolation>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PcbZone {
+    pub net: String,
+    pub layer: CopperLayer,
+    #[serde(default)]
+    pub poly: Vec<[f32; 2]>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiffPairHud {
     #[serde(default)]
@@ -254,6 +262,8 @@ pub struct PcbBoard {
     pub components: Vec<PcbComponent>,
     pub tracks: Vec<PcbTrack>,
     pub vias: Vec<PcbVia>,
+    #[serde(default)]
+    pub zones: Vec<PcbZone>,
     #[serde(default)]
     pub keepouts: Vec<KeepoutZone>,
     #[serde(default)]
@@ -433,6 +443,7 @@ pub struct PcbPanel {
     next_pin_id: usize,
     checkpoints: Vec<CheckpointEntry>,
     active_diff: Option<CopperDiffOverlay>,
+    shove_enabled: bool,
 }
 
 impl Default for PcbPanel {
@@ -491,6 +502,7 @@ impl Default for PcbPanel {
             next_pin_id: 1,
             checkpoints: Vec::new(),
             active_diff: None,
+            shove_enabled: true,
         };
         panel.run_drc();
         panel
@@ -755,6 +767,7 @@ fn sample_board() -> PcbBoard {
         components,
         tracks,
         vias,
+        zones: Vec::new(),
         keepouts: Vec::new(),
         kicad_drc: None,
         net_classes,
@@ -1828,6 +1841,80 @@ impl PcbPanel {
         });
     }
 
+    fn shove_move_server(&mut self, egui_ctx: egui::Context, comp_ref: String, x_mm: f32, y_mm: f32) {
+        let Some(rt) = shared_rt() else { return; };
+        let tx = self.sync_tx.clone();
+        self.status_msg = format!("Shove-routing around moved {comp_ref}...");
+        rt.spawn(async move {
+            let msg = match shared_http() {
+                Some(client) => {
+                    let body = serde_json::json!({
+                        "tool": "shove_move_component",
+                        "args": {"comp": comp_ref, "x_mm": x_mm, "y_mm": y_mm}
+                    });
+                    match client.post("http://127.0.0.1:5051").timeout(Duration::from_secs(15)).json(&body).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let v = r.json::<serde_json::Value>().await.unwrap_or_default();
+                            let ms = v.get("elapsed_ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                            let n_shoved = v.get("shoved_nets").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+                            // Fetch updated board immediately after shove
+                            if let Ok(br) = client.get("http://127.0.0.1:5051/api/board").timeout(Duration::from_secs(6)).send().await {
+                                if let Ok(board) = br.json::<PcbBoard>().await {
+                                    SyncMsg::Loaded(board, format!("Shove-routed {n_shoved} nets around {comp_ref} in {ms:.0}ms"))
+                                } else {
+                                    SyncMsg::Status(format!("Shove-routed {n_shoved} nets in {ms:.0}ms"))
+                                }
+                            } else {
+                                SyncMsg::Status(format!("Shove-routed {n_shoved} nets in {ms:.0}ms"))
+                            }
+                        }
+                        _ => SyncMsg::Status(format!("Moved {comp_ref} locally")),
+                    }
+                }
+                None => SyncMsg::Status("HTTP init failed".into()),
+            };
+            let _ = tx.send(msg);
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn sync_kicad_live_server(&mut self, egui_ctx: egui::Context, direction: &'static str) {
+        let Some(rt) = shared_rt() else { return; };
+        let tx = self.sync_tx.clone();
+        self.status_msg = format!("KiCad Live Sync ({direction})...");
+        rt.spawn(async move {
+            let msg = match shared_http() {
+                Some(client) => {
+                    let body = serde_json::json!({"tool": "sync_kicad_live", "args": {"direction": direction}});
+                    match client.post("http://127.0.0.1:5051").timeout(Duration::from_secs(15)).json(&body).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let v = r.json::<serde_json::Value>().await.unwrap_or_default();
+                            let act = v.get("action").and_then(|x| x.as_str()).unwrap_or("synced");
+                            let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                            if act == "pulled" || act == "auto_pulled" {
+                                if let Ok(br) = client.get("http://127.0.0.1:5051/api/board").timeout(Duration::from_secs(6)).send().await {
+                                    if let Ok(board) = br.json::<PcbBoard>().await {
+                                        SyncMsg::Loaded(board, format!("KiCad Live Sync: {act} ← {path}"))
+                                    } else {
+                                        SyncMsg::Status(format!("KiCad Live Sync: {act}"))
+                                    }
+                                } else {
+                                    SyncMsg::Status(format!("KiCad Live Sync: {act}"))
+                                }
+                            } else {
+                                SyncMsg::Status(format!("KiCad Live Sync: {act} ({path})"))
+                            }
+                        }
+                        _ => SyncMsg::Status("KiCad Live Sync failed".into()),
+                    }
+                }
+                None => SyncMsg::Status("HTTP init failed".into()),
+            };
+            let _ = tx.send(msg);
+            egui_ctx.request_repaint();
+        });
+    }
+
     fn export_fab_pack_server(&mut self, egui_ctx: egui::Context) {
         if self.syncing {
             return;
@@ -2488,6 +2575,36 @@ impl PcbPanel {
                     {
                         let next_l = if is_4l { 2 } else { 4 };
                         self.set_stackup_server(ui.ctx().clone(), next_l);
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if self.shove_enabled { "⇄ Shove" } else { "Shove" })
+                                    .size(11.0)
+                                    .strong()
+                                    .color(if self.shove_enabled { pal.accent } else { pal.dim }),
+                            )
+                            .fill(pal.surface)
+                            .corner_radius(CornerRadius::same(5)),
+                        )
+                        .on_hover_text("Interactive Push-and-Shove: dragging a part surgically reroutes colliding tracks via Rust jac-router (<40ms)")
+                        .clicked()
+                    {
+                        self.shove_enabled = !self.shove_enabled;
+                    }
+
+                    if ui
+                        .add_enabled(
+                            !self.syncing,
+                            egui::Button::new(RichText::new("🔄 KiCad Sync").size(11.0).color(pal.fg))
+                                .fill(pal.surface)
+                                .corner_radius(CornerRadius::same(5)),
+                        )
+                        .on_hover_text("Live two-way KiCad sync (pulls edits saved in KiCad GUI or initializes live board.kicad_pcb)")
+                        .clicked()
+                    {
+                        self.sync_kicad_live_server(ui.ctx().clone(), "auto");
                     }
 
                     if !self.board.diff_pair_reports.is_empty() {
@@ -3281,8 +3398,15 @@ impl PcbPanel {
                             }
                         }
                     } else if resp.drag_stopped_by(PointerButton::Primary) {
-                        if self.dragging_comp.take().is_some() {
+                        if let Some((cid, _)) = self.dragging_comp.take() {
                             self.local_dirty = true;
+                            if self.shove_enabled {
+                                if let Some(c) = self.board.components.iter().find(|c| c.id == cid) {
+                                    let r = c.refdes.clone();
+                                    let (cx, cy) = (c.x, c.y);
+                                    self.shove_move_server(ui.ctx().clone(), r, cx, cy);
+                                }
+                            }
                             self.run_drc();
                         }
                     } else if resp.clicked_by(PointerButton::Primary) {
@@ -3470,32 +3594,51 @@ impl PcbPanel {
         let substrate = Color32::from_rgb(16, 36, 26);
         p.rect_filled(brect, CornerRadius::same(board_cr), substrate);
 
-        // Ground plane pour on B.Cu
+        // Native filled copper pour zones (B.Cu / In1.Cu / In2.Cu / F.Cu SW & split planes!)
         if self.show_gnd_pour {
             let pour_rect = brect.shrink((0.8 * self.zoom).min(10.0));
-            p.rect_filled(
-                pour_rect,
-                CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(45, 96, 175, 42),
-            );
-            // Subtle diagonal copper hatch
-            let hatch_step = 14.0_f32;
-            let mut x = pour_rect.min.x - pour_rect.height();
-            let hcol = Color32::from_rgba_unmultiplied(76, 138, 245, 22);
-            while x < pour_rect.max.x {
-                let a = Pos2::new(x, pour_rect.max.y);
-                let b = Pos2::new(x + pour_rect.height(), pour_rect.min.y);
-                if let Some((ca, cb)) = clip_line_to_rect(a, b, pour_rect) {
-                    p.line_segment([ca, cb], Stroke::new(1.0, hcol));
+            if !self.board.zones.is_empty() {
+                for z in &self.board.zones {
+                    if z.poly.len() < 3 {
+                        continue;
+                    }
+                    let pts: Vec<Pos2> = z.poly.iter().map(|pt| self.world_to_screen(rect, pt[0], pt[1])).collect();
+                    let base = z.layer.color();
+                    let alpha = match z.layer {
+                        CopperLayer::Front => 72,
+                        CopperLayer::Back => 46,
+                        CopperLayer::In1 => 34,
+                        CopperLayer::In2 => 30,
+                    };
+                    let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+                    let stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 145));
+                    p.add(egui::Shape::convex_polygon(pts, fill, stroke));
                 }
-                x += hatch_step;
+            } else {
+                p.rect_filled(
+                    pour_rect,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(45, 96, 175, 42),
+                );
+                // Subtle diagonal copper hatch
+                let hatch_step = 14.0_f32;
+                let mut x = pour_rect.min.x - pour_rect.height();
+                let hcol = Color32::from_rgba_unmultiplied(76, 138, 245, 22);
+                while x < pour_rect.max.x {
+                    let a = Pos2::new(x, pour_rect.max.y);
+                    let b = Pos2::new(x + pour_rect.height(), pour_rect.min.y);
+                    if let Some((ca, cb)) = clip_line_to_rect(a, b, pour_rect) {
+                        p.line_segment([ca, cb], Stroke::new(1.0_f32, hcol));
+                    }
+                    x += hatch_step;
+                }
+                p.rect_stroke(
+                    pour_rect,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(76, 138, 245, 110)),
+                    StrokeKind::Inside,
+                );
             }
-            p.rect_stroke(
-                pour_rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(76, 138, 245, 110)),
-                StrokeKind::Inside,
-            );
             // Carve out footprint copper-pour keepout zones (e.g. ESP32 PCB antenna keepout)
             for ko in &self.board.keepouts {
                 let kmin = self.world_to_screen(rect, ko.x1, ko.y1);
@@ -3607,12 +3750,23 @@ impl PcbPanel {
                 StrokeKind::Outside,
             );
 
-            // Component silkscreen body
-            p.rect_filled(body_rect, CornerRadius::same(2), Color32::from_rgba_unmultiplied(24, 28, 36, 210));
+            // Component silkscreen body (distinguishes F.Cu white vs B.Cu back-side cyan-blue!)
+            let is_back_comp = comp.layer == CopperLayer::Back;
+            let body_fill = if is_back_comp {
+                Color32::from_rgba_unmultiplied(18, 32, 52, 185)
+            } else {
+                Color32::from_rgba_unmultiplied(24, 28, 36, 210)
+            };
+            let silk_col = if is_back_comp {
+                Color32::from_rgb(122, 186, 255)
+            } else {
+                Color32::from_rgb(228, 232, 238)
+            };
+            p.rect_filled(body_rect, CornerRadius::same(2), body_fill);
             p.rect_stroke(
                 body_rect,
                 CornerRadius::same(2),
-                Stroke::new(1.3, Color32::from_rgb(228, 232, 238)),
+                Stroke::new(1.3_f32, silk_col),
                 StrokeKind::Inside,
             );
 
