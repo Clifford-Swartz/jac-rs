@@ -1144,15 +1144,52 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
             }),
         },
         ToolDecl {
+            name: "jac__pcb_search_library".into(),
+            description: "Search the ENTIRE locally installed KiCad 8/9/10 symbol & footprint library (~22,000+ real parts: STM32, RP2040, BMP280, BME280, TPS62130, MCP2515, MPU6050, op-amps, MOSFETs, connectors, etc.) and return exact 'Library:Symbol' IDs and footprints that can be used directly in jac__pcb_build_circuit or jac__pcb_add_kicad_symbol.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Part or keyword to search (e.g. 'BMP280', 'RP2040', 'STM32F405', 'AMS1117', 'CAN')." },
+                    "kind": { "type": "string", "enum": ["symbol", "footprint", "both"], "description": "Default 'symbol'." },
+                    "limit": { "type": "integer", "description": "Max matches (default 15, max 50)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_add_kicad_symbol".into(),
+            description: "Load ANY real part from the local KiCad 8/9/10 library by 'Library:Symbol' ID (e.g. 'Sensor_Pressure:BMP280', 'Regulator_Linear:AMS1117-3.3') with its real KiCad footprint & 3D STEP model, place it on the schematic & PCB, and return its ref and full pin map.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "lib_id": { "type": "string", "description": "Exact KiCad 'Library:Symbol' ID from jac__pcb_search_library." },
+                    "ref": { "type": "string", "description": "Optional explicit ref designator (e.g. 'U3')." },
+                    "value": { "type": "string" },
+                    "footprint": { "type": "string", "description": "Optional 'PrettyLib:Footprint' override." }
+                },
+                "required": ["lib_id"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_placement_audit".into(),
+            description: "Run Backplane-grade EE placement quality audit: HPWL wirelength (mm), airwire crossings, wrong-way-round passives ('GROUND PAD FACES PIN'), decoupling cap gaps to IC power pins, courtyard overlaps, and RF antenna keepout clearance. Optionally pass optimize=true to run pin-side rotation + local-search optimization first.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "optimize": { "type": "boolean", "description": "If true, run pin-side rotation + local-search placement optimizer before auditing (default false)." }
+                }
+            }),
+        },
+        ToolDecl {
             name: "jac__pcb_build_circuit".into(),
-            description: "Build or extend an entire schematic & PCB in ONE batch call: add multiple components and connect all wires/nets at once (optionally resetting, auto-placing, adding B.Cu GND pour, and auto-routing). STRONGLY preferred over calling add_component / add_wire one by one! Built-in types & pins: esp32 [3V3, EN, GPIO0, GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GND, TX, RX, USB_D+, USB_D-], ldo_3v3 (AMS1117-3.3 SOT-223) [VIN, GND, VOUT], usb_c [VBUS, GND, CC1, CC2, D+, D-], resistor [1, 2], capacitor [1, 2], cap_polar [+, -], inductor [1, 2], led [A, K], diode [A, K], npn [B, C, E], pnp [B, C, E], connector_2pin [1, 2], button [1, 2], pot [1, 2, 3], 555 [GND, TRIG, OUT, RESET, CTRL, THRES, DISCH, VCC], ic_generic [1..6], vcc/gnd/3v3 [1].".into(),
+            description: "Build or extend an entire schematic & PCB in ONE batch call: add multiple components (built-ins OR ANY local KiCad 'Library:Symbol' ID from jac__pcb_search_library!) and connect all wires/nets at once (supporting pin numbers OR KiCad pin names like 'U3.SCK', 'U3.VDD'), plus auto-layout + pin-side rotation optimization, optional M2/M3 corner mounting holes, B.Cu GND pour, and 2-layer A* routing. STRONGLY preferred over calling add_component / add_wire one by one! Built-in types & pins: esp32 [3V3, EN, GPIO0, GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GND, TX, RX, USB_D+, USB_D-], ldo_3v3 (AMS1117-3.3 SOT-223) [VIN, GND, VOUT], usb_c [VBUS, GND, CC1, CC2, D+, D-], resistor [1, 2], capacitor [1, 2], cap_polar [+, -], inductor [1, 2], led [A, K], diode [A, K], npn [B, C, E], pnp [B, C, E], connector_2pin [1, 2], button [1, 2], pot [1, 2, 3], mounting_hole_m3, mounting_hole_m2, 555 [GND, TRIG, OUT, RESET, CTRL, THRES, DISCH, VCC], ic_generic [1..6], vcc/gnd/3v3 [1].".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "reset": { "type": "boolean", "description": "If true, clear the board before building (default false)." },
                     "components": {
                         "type": "array",
-                        "description": "Components to place. Each entry: {type, ref (optional e.g. 'U1'/'R1'), value, footprint, lcsc}.",
+                        "description": "Components to place. Each entry: {type (built-in or KiCad 'Library:Symbol'), ref (optional e.g. 'U1'/'R1'), value, footprint, lcsc}.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -1181,7 +1218,8 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
                             }
                         }
                     },
-                    "auto_layout": { "type": "boolean", "description": "Auto-place schematic + PCB after wiring (default true)." },
+                    "auto_layout": { "type": "boolean", "description": "Auto-place schematic + PCB with pin-side rotation optimizer (default true)." },
+                    "mounting_holes": { "type": "string", "enum": ["M2", "M3"], "description": "Optional: add 4 corner M2 or M3 mounting holes clear of components & RF keepouts." },
                     "add_gnd_pour": { "type": "boolean", "description": "Add B.Cu GND copper pour plane (default false)." },
                     "auto_route": { "type": "boolean", "description": "Run 2-layer A* autorouter after placement (default false)." }
                 },
@@ -2537,6 +2575,45 @@ async fn execute_tool(
                 Err(e) => (format!("add_component failed: {e}"), true, Vec::new()),
             }
         }
+        "jac__pcb_search_library" => {
+            match call_pcb_rpc(http, "search_kicad_library", args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
+                Err(e) => (format!("search_kicad_library failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_add_kicad_symbol" => {
+            match call_pcb_rpc(http, "add_kicad_symbol", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let comp = v.get("component").cloned().unwrap_or(Value::Null);
+                    let refdes = comp.get("ref").and_then(|x| x.as_str()).unwrap_or("?");
+                    let ctype = comp.get("type").and_then(|x| x.as_str()).unwrap_or("?");
+                    let fp = v.get("footprint").and_then(|x| x.as_str()).unwrap_or("");
+                    let fp_ok = v.get("footprint_found").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let pin_map = serde_json::to_string(&v.get("pin_map").cloned().unwrap_or(Value::Null)).unwrap_or_default();
+                    (
+                        format!("Placed KiCad symbol {refdes} ({ctype}, footprint={fp}, fp_found={fp_ok})\nPins: {pin_map}"),
+                        false,
+                        Vec::new(),
+                    )
+                }
+                Err(e) => (format!("add_kicad_symbol failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_placement_audit" => {
+            let opt = args.get("optimize").and_then(|x| x.as_bool()).unwrap_or(false);
+            let mut opt_note = String::new();
+            if opt {
+                if let Ok(ov) = call_pcb_rpc(http, "optimize_placement", json!({"passes": 2})).await {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    opt_note = format!("Optimization: {}\n", serde_json::to_string(&ov).unwrap_or_default());
+                }
+            }
+            match call_pcb_rpc(http, "placement_audit", json!({})).await {
+                Ok(v) => (format!("{opt_note}{}", serde_json::to_string_pretty(&v).unwrap_or_default()), false, Vec::new()),
+                Err(e) => (format!("placement_audit failed: {e}"), true, Vec::new()),
+            }
+        }
         "jac__pcb_build_circuit" => {
             match call_pcb_rpc(http, "build_circuit", args).await {
                 Ok(v) => {
@@ -2577,6 +2654,13 @@ async fn execute_tool(
                                 format!(": {}", serde_json::to_string(&failed).unwrap_or_default())
                             }
                         ));
+                    }
+                    if let Some(pa) = v.get("placement_audit").filter(|x| !x.is_null()) {
+                        let grade = pa.get("grade").and_then(|x| x.as_str()).unwrap_or("?");
+                        let hpwl = pa.get("hpwl_mm").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let xings = pa.get("airwire_crossings").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let ww = pa.get("wrong_way_parts").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+                        lines.push(format!("Placement Audit: Grade {grade} (HPWL={hpwl:.1}mm, crossings={xings}, wrong_way={ww})"));
                     }
                     if let Some(erc) = v.get("erc") {
                         let errs = erc.get("errors").and_then(|x| x.as_u64()).unwrap_or(0);
@@ -2922,6 +3006,13 @@ fn summarize_tool_call(name: &str, args: &Value) -> String {
                 (true, true) => ctype.to_string(),
             }
         }
+        "jac__pcb_search_library" => args.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        "jac__pcb_add_kicad_symbol" => args.get("lib_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        "jac__pcb_placement_audit" => if args.get("optimize").and_then(|x| x.as_bool()).unwrap_or(false) {
+            "optimize + audit".to_string()
+        } else {
+            "audit".to_string()
+        },
         "jac__pcb_build_circuit" => {
             let nc = args.get("components").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
             let nw = args.get("wires").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
@@ -2976,6 +3067,7 @@ fn is_mutating_tool(name: &str, args: &Value) -> bool {
         | "jac__sim_bench_to_pcb"
         | "jac__simulate_any_chip"
         | "jac__pcb_build_circuit"
+        | "jac__pcb_add_kicad_symbol"
         | "jac__pcb_add_component"
         | "jac__pcb_add_wire"
         | "jac__pcb_remove_component"
@@ -2986,6 +3078,7 @@ fn is_mutating_tool(name: &str, args: &Value) -> bool {
         | "jac__pcb_fab_pack"
         | "jac__pcb_export" => true,
         "jac__pcb_state" => args.get("reset").and_then(|x| x.as_bool()).unwrap_or(false),
+        "jac__pcb_placement_audit" => args.get("optimize").and_then(|x| x.as_bool()).unwrap_or(false),
         "jac__pcb_checkpoint" => matches!(
             args.get("action").and_then(|x| x.as_str()).unwrap_or(""),
             "save" | "restore"
