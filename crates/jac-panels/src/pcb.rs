@@ -31,6 +31,8 @@ fn shared_http() -> Option<&'static reqwest::Client> {
 pub enum CopperLayer {
     Front,
     Back,
+    In1,
+    In2,
 }
 
 impl CopperLayer {
@@ -38,6 +40,8 @@ impl CopperLayer {
         match self {
             Self::Front => "F.Cu",
             Self::Back => "B.Cu",
+            Self::In1 => "In1.Cu",
+            Self::In2 => "In2.Cu",
         }
     }
 
@@ -45,6 +49,8 @@ impl CopperLayer {
         match self {
             Self::Front => Color32::from_rgb(228, 76, 76),
             Self::Back => Color32::from_rgb(76, 138, 245),
+            Self::In1 => Color32::from_rgb(232, 178, 62),
+            Self::In2 => Color32::from_rgb(68, 206, 198),
         }
     }
 
@@ -52,6 +58,8 @@ impl CopperLayer {
         match self {
             Self::Front => Self::Back,
             Self::Back => Self::Front,
+            Self::In1 => Self::In2,
+            Self::In2 => Self::Front,
         }
     }
 }
@@ -220,6 +228,22 @@ pub struct CachedKicadDrc {
     pub violations: Vec<CachedKicadViolation>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DiffPairHud {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub target_ohm: f32,
+    #[serde(default)]
+    pub pos_len_mm: f32,
+    #[serde(default)]
+    pub neg_len_mm: f32,
+    #[serde(default)]
+    pub skew_mm: f32,
+    #[serde(default)]
+    pub ok: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PcbBoard {
     pub name: String,
@@ -237,6 +261,10 @@ pub struct PcbBoard {
     pub net_classes: Vec<NetClass>,
     #[serde(default)]
     pub sim_link: Option<SimLink>,
+    #[serde(default)]
+    pub diff_pair_reports: Vec<DiffPairHud>,
+    #[serde(default)]
+    pub router_engine: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -731,6 +759,8 @@ fn sample_board() -> PcbBoard {
         kicad_drc: None,
         net_classes,
         sim_link: None,
+        diff_pair_reports: Vec::new(),
+        router_engine: String::new(),
     }
 }
 
@@ -2460,6 +2490,18 @@ impl PcbPanel {
                         self.set_stackup_server(ui.ctx().clone(), next_l);
                     }
 
+                    if !self.board.diff_pair_reports.is_empty() {
+                        for dp in self.board.diff_pair_reports.iter().take(2) {
+                            let dp_col = if dp.ok { pal.success } else { pal.amber };
+                            let txt = format!("≈ {} {:.0}Ω Δ{:.2}mm", dp.name, dp.target_ohm, dp.skew_mm);
+                            ui.label(RichText::new(txt).size(10.5).strong().color(dp_col))
+                                .on_hover_text(format!(
+                                    "Differential pair {} ({:.0} Ω): P={:.2} mm, N={:.2} mm, skew={:.3} mm",
+                                    dp.name, dp.target_ohm, dp.pos_len_mm, dp.neg_len_mm, dp.skew_mm
+                                ));
+                        }
+                    }
+
                     ui.separator();
 
                     if ui
@@ -2469,7 +2511,7 @@ impl PcbPanel {
                                 .fill(pal.surface)
                                 .corner_radius(CornerRadius::same(5)),
                         )
-                        .on_hover_text("2-layer obstacle-aware A* autorouter via :5051")
+                        .on_hover_text("Compiled Rust N-layer PathFinder + Diff-Pair autorouter via :5051")
                         .clicked()
                     {
                         self.auto_route_server(ui.ctx().clone());
@@ -3502,9 +3544,9 @@ impl PcbPanel {
             StrokeKind::Outside,
         );
 
-        // Render B.Cu tracks first, then F.Cu tracks (with Phase 2 Live Renode voltage overlay!)
+        // Render B.Cu -> In2.Cu -> In1.Cu -> F.Cu tracks (full 4-layer stackup + Live Renode voltage overlay!)
         let live_on = self.live_sim_enabled && self.live_sim.connected;
-        for layer in [CopperLayer::Back, CopperLayer::Front] {
+        for layer in [CopperLayer::Back, CopperLayer::In2, CopperLayer::In1, CopperLayer::Front] {
             for tr in &self.board.tracks {
                 if tr.layer != layer {
                     continue;
@@ -4321,6 +4363,8 @@ pub(crate) fn live_voltage_color(v: f64, net: &str, layer: CopperLayer) -> Color
         match layer {
             CopperLayer::Front => Color32::from_rgb(92, 128, 168),
             CopperLayer::Back => Color32::from_rgb(66, 108, 172),
+            CopperLayer::In1 => Color32::from_rgb(208, 162, 68),
+            CopperLayer::In2 => Color32::from_rgb(64, 178, 172),
         }
     } else if net.eq_ignore_ascii_case("3V3")
         || net.eq_ignore_ascii_case("5V")

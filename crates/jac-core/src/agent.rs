@@ -1232,12 +1232,81 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
             }),
         },
         ToolDecl {
+            name: "jac__pcb_set_board_constraints".into(),
+            description: "Lock explicit board dimensions (width_mm, height_mm), rounded corner radius, edge-connector locks (e.g. {'J1': 'bottom'}), and F.SilkS board title/revision stamp.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "width_mm": { "type": "number", "description": "Minimum board width in mm." },
+                    "height_mm": { "type": "number", "description": "Minimum board height in mm." },
+                    "corner_radius_mm": { "type": "number", "description": "Board corner radius in mm (default 2.5)." },
+                    "edge_locks": { "type": "object", "description": "Map of ref -> edge ('top'|'bottom'|'left'|'right')." },
+                    "title": { "type": "string", "description": "F.SilkS board title text." },
+                    "revision": { "type": "string", "description": "Board revision string (e.g. 'Rev 1.0')." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_set_diff_pair".into(),
+            description: "Register an impedance-controlled differential pair (e.g. USB_DP/USB_DN @ 90 ohm, CAN_H/CAN_L @ 120 ohm) for coupled 45-deg routing + automatic serpentine length matching in jac-router.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pos_net": { "type": "string", "description": "Positive net name (e.g. 'USB_DP')." },
+                    "neg_net": { "type": "string", "description": "Negative net name (e.g. 'USB_DN')." },
+                    "target_ohm": { "type": "number", "description": "Target differential impedance in ohms (default 90.0)." },
+                    "max_skew_mm": { "type": "number", "description": "Max length skew tolerance in mm (default 0.5)." },
+                    "name": { "type": "string", "description": "Optional pair label (e.g. 'USB_90R')." }
+                },
+                "required": ["pos_net", "neg_net"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_add_fiducials".into(),
+            description: "Place 3 asymmetric SMT optical registration fiducials (Fiducial_1mm_Mask2mm) in board corners clear of holes/keepouts for JLCPCB pick-and-place assembly.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer", "description": "Number of fiducials (default 3)." },
+                    "inset_mm": { "type": "number", "description": "Inset from board edge in mm (default 4.2)." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_lookup_lcsc_part".into(),
+            description: "Search JLCPCB Basic Parts catalog ($0 extended reel fee!) and optional live LCSC stock/pricing by keyword, value, or C-number.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Part value, name, or LCSC C-number (e.g. '10k', 'AMS1117', 'USBLC6')." },
+                    "prefer_basic": { "type": "boolean", "description": "Rank JLCPCB Basic parts first (default true)." },
+                    "live": { "type": "boolean", "description": "Also query live JLCPCB/LCSC search API (default false)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_run_kicad_erc".into(),
+            description: "Export the schematic to real KiCad 9 .kicad_sch (with embedded lib_symbols and no_connect flags) and run real kicad-cli sch erc --format json.".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDecl {
             name: "jac__pcb_build_circuit".into(),
-            description: "Build or extend an entire schematic & PCB in ONE batch call: add multiple components (built-ins OR ANY local KiCad 'Library:Symbol' ID from jac__pcb_search_library!) and connect all wires/nets at once (supporting pin numbers OR KiCad pin names like 'U3.SCK', 'U3.VDD'), plus auto-layout + pin-side rotation optimization, optional M2/M3 corner mounting holes, B.Cu GND pour, and 2-layer A* routing. STRONGLY preferred over calling add_component / add_wire one by one! Built-in types & pins: esp32 [3V3, EN, GPIO0, GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GND, TX, RX, USB_D+, USB_D-], ldo_3v3 (AMS1117-3.3 SOT-223) [VIN, GND, VOUT], usb_c [VBUS, GND, CC1, CC2, D+, D-], resistor [1, 2], capacitor [1, 2], cap_polar [+, -], inductor [1, 2], led [A, K], diode [A, K], npn [B, C, E], pnp [B, C, E], connector_2pin [1, 2], button [1, 2], pot [1, 2, 3], mounting_hole_m3, mounting_hole_m2, 555 [GND, TRIG, OUT, RESET, CTRL, THRES, DISCH, VCC], ic_generic [1..6], vcc/gnd/3v3 [1].".into(),
+            description: "Build or extend an entire schematic & PCB in ONE batch call: add multiple components (built-ins OR ANY local KiCad 'Library:Symbol' ID from jac__pcb_search_library!) and connect all wires/nets at once (supporting pin numbers OR KiCad pin names like 'U3.SCK', 'U3.VDD'), plus Senior-EE auto-layout (MCU/LDO/buck hot-loop/crystal/inline ESD/USB-C), optional 2L or 4L stackup, M2/M3 mounting holes, 3x SMT fiducials, differential pairs, copper pours, and compiled Rust N-layer PathFinder autorouting. STRONGLY preferred over calling add_component / add_wire one by one! Built-in types & pins: esp32 [3V3, EN, GPIO0, GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GND, TX, RX, USB_D+, USB_D-], ldo_3v3 (AMS1117-3.3 SOT-223) [VIN, GND, VOUT], usb_c [VBUS, GND, CC1, CC2, D+, D-], resistor [1, 2], capacitor [1, 2], cap_polar [+, -], inductor [1, 2], led [A, K], diode [A, K], npn [B, C, E], pnp [B, C, E], connector_2pin [1, 2], button [1, 2], pot [1, 2, 3], mounting_hole_m3, mounting_hole_m2, 555 [GND, TRIG, OUT, RESET, CTRL, THRES, DISCH, VCC], ic_generic [1..6], vcc/gnd/3v3 [1].".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "reset": { "type": "boolean", "description": "If true, clear the board before building (default false)." },
+                    "stackup_layers": { "type": "integer", "enum": [2, 4], "description": "Copper stackup: 2 (F.Cu/B.Cu) or 4 (F.Cu / In1.Cu GND / In2.Cu 3V3 / B.Cu)." },
+                    "board_constraints": {
+                        "type": "object",
+                        "description": "Optional mechanical constraints: {width_mm, height_mm, corner_radius_mm, edge_locks, title, revision}."
+                    },
+                    "diff_pairs": {
+                        "type": "array",
+                        "description": "Optional impedance-controlled differential pairs: [{name, pos_net, neg_net, target_ohm, max_skew_mm}].",
+                        "items": { "type": "object" }
+                    },
                     "components": {
                         "type": "array",
                         "description": "Components to place. Each entry: {type (built-in or KiCad 'Library:Symbol'), ref (optional e.g. 'U1'/'R1'), value, footprint, lcsc}.",
@@ -1269,10 +1338,11 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
                             }
                         }
                     },
-                    "auto_layout": { "type": "boolean", "description": "Auto-place schematic + PCB with pin-side rotation optimizer (default true)." },
+                    "auto_layout": { "type": "boolean", "description": "Auto-place schematic + PCB with Senior-EE v8 optimizer (default true)." },
                     "mounting_holes": { "type": "string", "enum": ["M2", "M3"], "description": "Optional: add 4 corner M2 or M3 mounting holes clear of components & RF keepouts." },
-                    "add_gnd_pour": { "type": "boolean", "description": "Add B.Cu GND copper pour plane (default false)." },
-                    "auto_route": { "type": "boolean", "description": "Run 2-layer A* autorouter after placement (default false)." }
+                    "fiducials": { "type": "boolean", "description": "Add 3 asymmetric SMT fiducial markers in board corners (default false)." },
+                    "add_gnd_pour": { "type": "boolean", "description": "Add GND copper pour plane (B.Cu on 2L, In1.Cu+In2.Cu on 4L; default false)." },
+                    "auto_route": { "type": "boolean", "description": "Run compiled Rust N-layer PathFinder + Diff-Pair autorouter after placement (default false)." }
                 },
                 "required": ["components"]
             }),
@@ -2723,6 +2793,45 @@ async fn execute_tool(
                 Err(e) => (format!("set_fab_profile failed: {e}"), true, Vec::new()),
             }
         }
+        "jac__pcb_set_board_constraints" => {
+            match call_pcb_rpc(http, "set_board_constraints", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("set_board_constraints failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_set_diff_pair" => {
+            match call_pcb_rpc(http, "set_diff_pair", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("set_diff_pair failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_add_fiducials" => {
+            match call_pcb_rpc(http, "add_fiducials", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("add_fiducials failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_lookup_lcsc_part" => {
+            match call_pcb_rpc(http, "lookup_lcsc_part", args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new()),
+                Err(e) => (format!("lookup_lcsc_part failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_run_kicad_erc" => {
+            match call_pcb_rpc(http, "run_kicad_erc", args).await {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new()),
+                Err(e) => (format!("run_kicad_erc failed: {e}"), true, Vec::new()),
+            }
+        }
         "jac__pcb_build_circuit" => {
             match call_pcb_rpc(http, "build_circuit", args).await {
                 Ok(v) => {
@@ -2751,11 +2860,13 @@ async fn execute_tool(
                         lines.push(format!("  {r} ({t}, {val}, lcsc={lcsc}) pins=[{pins}]"));
                     }
                     if let Some(rt) = v.get("route").filter(|x| !x.is_null()) {
+                        let engine = rt.get("engine").and_then(|x| x.as_str()).unwrap_or("router");
+                        let ms = rt.get("elapsed_ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
                         let routed = rt.get("routed").and_then(|x| x.as_u64()).unwrap_or(0);
                         let vias = rt.get("n_vias").and_then(|x| x.as_u64()).unwrap_or(0);
                         let failed = rt.get("failed").and_then(|x| x.as_array()).cloned().unwrap_or_default();
                         lines.push(format!(
-                            "Auto-route: {routed} connections, {vias} vias, {} failed{}",
+                            "Auto-route ({engine}, {ms:.0}ms): {routed} connections, {vias} vias, {} failed{}",
                             failed.len(),
                             if failed.is_empty() {
                                 String::new()
@@ -2763,6 +2874,16 @@ async fn execute_tool(
                                 format!(": {}", serde_json::to_string(&failed).unwrap_or_default())
                             }
                         ));
+                        if let Some(dps) = rt.get("diff_pairs").and_then(|x| x.as_array()) {
+                            for dp in dps {
+                                let nm = dp.get("name").and_then(|x| x.as_str()).unwrap_or("DP");
+                                let ohm = dp.get("target_ohm").and_then(|x| x.as_f64()).unwrap_or(90.0);
+                                let skew = dp.get("skew_mm").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                let lp = dp.get("pos_len_mm").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                let ln = dp.get("neg_len_mm").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                lines.push(format!("  DiffPair {nm} ({ohm:.0} ohm): P={lp:.2}mm N={ln:.2}mm skew={skew:.3}mm"));
+                            }
+                        }
                     }
                     if let Some(pa) = v.get("placement_audit").filter(|x| !x.is_null()) {
                         let grade = pa.get("grade").and_then(|x| x.as_str()).unwrap_or("?");
@@ -3139,6 +3260,16 @@ fn summarize_tool_call(name: &str, args: &Value) -> String {
             ns.join(", ")
         }
         "jac__pcb_set_fab_profile" => args.get("fab").and_then(|x| x.as_str()).unwrap_or("jlcpcb").to_string(),
+        "jac__pcb_set_board_constraints" => args.get("title").and_then(|x| x.as_str()).unwrap_or("board constraints").to_string(),
+        "jac__pcb_set_diff_pair" => format!(
+            "{}/{} ({:.0}Ω)",
+            args.get("pos_net").and_then(|x| x.as_str()).unwrap_or("P"),
+            args.get("neg_net").and_then(|x| x.as_str()).unwrap_or("N"),
+            args.get("target_ohm").and_then(|x| x.as_f64()).unwrap_or(90.0),
+        ),
+        "jac__pcb_add_fiducials" => format!("{}x fiducials", args.get("count").and_then(|x| x.as_i64()).unwrap_or(3)),
+        "jac__pcb_lookup_lcsc_part" => args.get("query").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        "jac__pcb_run_kicad_erc" => "KiCad 9 ERC".to_string(),
         "jac__pcb_build_circuit" => {
             let nc = args.get("components").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
             let nw = args.get("wires").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
@@ -3203,6 +3334,9 @@ fn is_mutating_tool(name: &str, args: &Value) -> bool {
         | "jac__pcb_route_nets"
         | "jac__pcb_ripup_nets"
         | "jac__pcb_set_fab_profile"
+        | "jac__pcb_set_board_constraints"
+        | "jac__pcb_set_diff_pair"
+        | "jac__pcb_add_fiducials"
         | "jac__pcb_add_zone"
         | "jac__pcb_import_kicad"
         | "jac__pcb_fab_pack"
