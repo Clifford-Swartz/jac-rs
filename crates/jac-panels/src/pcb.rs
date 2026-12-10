@@ -1897,7 +1897,7 @@ impl PcbPanel {
         self.view_3d_side = side.to_string();
         self.view_3d_loading = true;
         self.raytrace_overlay = true;
-        self.status_msg = format!("Raytracing KiCad 10 3D STEP ({side})...");
+        self.status_msg = format!("Raytracing Studio 3D STEP ({side})...");
         let tx = self.sync_tx.clone();
         let side_s = side.to_string();
         rt.spawn(async move {
@@ -3420,12 +3420,13 @@ impl PcbPanel {
             p.hline(rect.x_range(), sy, Stroke::new(1.0, if gy % 5 == 0 { major_col } else { grid_col }));
         }
 
-        // Board substrate & Edge.Cuts outline
+        // Board substrate & Edge.Cuts outline (physical R2.5 mm rounded corners matching KiCad export)
         let bmin = self.world_to_screen(rect, 0.0, 0.0);
         let bmax = self.world_to_screen(rect, self.board.width_mm, self.board.height_mm);
         let brect = Rect::from_min_max(bmin, bmax);
+        let board_cr = ((2.5 * self.zoom).clamp(4.0, 28.0)) as u8;
         let substrate = Color32::from_rgb(16, 36, 26);
-        p.rect_filled(brect, CornerRadius::same(6), substrate);
+        p.rect_filled(brect, CornerRadius::same(board_cr), substrate);
 
         // Ground plane pour on B.Cu
         if self.show_gnd_pour {
@@ -3493,10 +3494,10 @@ impl PcbPanel {
             }
         }
 
-        // Board Edge.Cuts gold outline
+        // Board Edge.Cuts gold outline (matches R2.5 mm rounded KiCad outline)
         p.rect_stroke(
             brect,
-            CornerRadius::same(6),
+            CornerRadius::same(board_cr),
             Stroke::new(1.8_f32, Color32::from_rgb(232, 200, 74)),
             StrokeKind::Outside,
         );

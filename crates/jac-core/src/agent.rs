@@ -1181,6 +1181,57 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
             }),
         },
         ToolDecl {
+            name: "jac__pcb_place_near_pin".into(),
+            description: "Backplane-style surgical placement: move a component (e.g. 'C3') right beside a specific anchor IC pin (e.g. anchor='U1', pin='2') within `within_mm`, auto-choosing the rotation where the shared-net pad faces the pin with 0 courtyard overlap, then optionally re-routing touched nets and returning the live KiCad DRC diff.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "comp": { "type": "string", "description": "Component ref to move (e.g. 'C3')." },
+                    "anchor": { "type": "string", "description": "Anchor IC ref (e.g. 'U1')." },
+                    "pin": { "type": "string", "description": "Anchor pin number or name (e.g. '2' or '3V3')." },
+                    "within_mm": { "type": "number", "description": "Target search radius in mm (default 3.5)." },
+                    "reroute": { "type": "boolean", "description": "Rip up and re-route nets touched by this part after moving (default true)." }
+                },
+                "required": ["comp", "anchor", "pin"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_route_nets".into(),
+            description: "Backplane-style surgical 45-degree octilinear router: rip up (optional) and route ONLY the specified nets or component refs (e.g. ['3V3', 'PROBE'] or ['R3']) against all existing copper, keeping B.Cu ground plane intact, and return per-net length/vias/layers + incremental KiCad DRC diff.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Net names or component refs to route." },
+                    "width_mm": { "type": "number", "description": "Optional trace width override in mm." },
+                    "ripup": { "type": "boolean", "description": "Rip up old tracks on these nets first (default true)." },
+                    "run_drc": { "type": "boolean", "description": "Return before/after KiCad DRC diff (default true)." }
+                },
+                "required": ["nets"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_ripup_nets".into(),
+            description: "Surgically remove copper tracks and vias ONLY on the specified nets (or ['*'] for all) without touching any other routed net.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Net names to rip up (or ['*'])." }
+                },
+                "required": ["nets"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_set_fab_profile".into(),
+            description: "Apply a manufacturer fab capability profile ('jlcpcb', 'jlcpcb_4layer', 'pcbway', 'oshpark') and optional rounded board corner radius in mm (default 2.5 mm) to KiCad DRC rules and export.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "fab": { "type": "string", "enum": ["jlcpcb", "jlcpcb_4layer", "pcbway", "oshpark"], "description": "Fab house preset." },
+                    "corner_radius_mm": { "type": "number", "description": "Rounded board outline corner radius in mm (default 2.5)." }
+                }
+            }),
+        },
+        ToolDecl {
             name: "jac__pcb_build_circuit".into(),
             description: "Build or extend an entire schematic & PCB in ONE batch call: add multiple components (built-ins OR ANY local KiCad 'Library:Symbol' ID from jac__pcb_search_library!) and connect all wires/nets at once (supporting pin numbers OR KiCad pin names like 'U3.SCK', 'U3.VDD'), plus auto-layout + pin-side rotation optimization, optional M2/M3 corner mounting holes, B.Cu GND pour, and 2-layer A* routing. STRONGLY preferred over calling add_component / add_wire one by one! Built-in types & pins: esp32 [3V3, EN, GPIO0, GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GND, TX, RX, USB_D+, USB_D-], ldo_3v3 (AMS1117-3.3 SOT-223) [VIN, GND, VOUT], usb_c [VBUS, GND, CC1, CC2, D+, D-], resistor [1, 2], capacitor [1, 2], cap_polar [+, -], inductor [1, 2], led [A, K], diode [A, K], npn [B, C, E], pnp [B, C, E], connector_2pin [1, 2], button [1, 2], pot [1, 2, 3], mounting_hole_m3, mounting_hole_m2, 555 [GND, TRIG, OUT, RESET, CTRL, THRES, DISCH, VCC], ic_generic [1..6], vcc/gnd/3v3 [1].".into(),
             parameters: json!({
@@ -2614,6 +2665,64 @@ async fn execute_tool(
                 Err(e) => (format!("placement_audit failed: {e}"), true, Vec::new()),
             }
         }
+        "jac__pcb_place_near_pin" => {
+            match call_pcb_rpc(http, "place_near_pin", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let summary = json!({
+                        "ok": v.get("ok"),
+                        "placed": v.get("placed"),
+                        "anchor": v.get("anchor"),
+                        "distance_mm": v.get("distance_mm"),
+                        "rotation": v.get("rotation"),
+                        "rerouted_nets": v.get("rerouted_nets"),
+                        "drc_diff": v.get("drc_diff"),
+                        "error": v.get("error"),
+                    });
+                    (serde_json::to_string_pretty(&summary).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("place_near_pin failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_route_nets" => {
+            match call_pcb_rpc(http, "route_nets", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let summary = json!({
+                        "ok": v.get("ok"),
+                        "routed_nets": v.get("routed_nets"),
+                        "drc_diff": v.get("drc_diff"),
+                        "error": v.get("error"),
+                    });
+                    (serde_json::to_string_pretty(&summary).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("route_nets failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_ripup_nets" => {
+            match call_pcb_rpc(http, "ripup_nets", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    let summary = json!({
+                        "ok": v.get("ok"),
+                        "ripped_tracks": v.get("ripped_tracks"),
+                        "nets": v.get("nets"),
+                        "error": v.get("error"),
+                    });
+                    (serde_json::to_string_pretty(&summary).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("ripup_nets failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__pcb_set_fab_profile" => {
+            match call_pcb_rpc(http, "set_fab_profile", args).await {
+                Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new())
+                }
+                Err(e) => (format!("set_fab_profile failed: {e}"), true, Vec::new()),
+            }
+        }
         "jac__pcb_build_circuit" => {
             match call_pcb_rpc(http, "build_circuit", args).await {
                 Ok(v) => {
@@ -3013,6 +3122,23 @@ fn summarize_tool_call(name: &str, args: &Value) -> String {
         } else {
             "audit".to_string()
         },
+        "jac__pcb_place_near_pin" => {
+            let c = args.get("comp").and_then(|x| x.as_str()).unwrap_or("?");
+            let a = args.get("anchor").and_then(|x| x.as_str()).unwrap_or("?");
+            let p = args.get("pin").and_then(|x| x.as_str()).unwrap_or("?");
+            format!("{c} -> {a}.{p}")
+        }
+        "jac__pcb_route_nets" => {
+            let ns: Vec<&str> = args.get("nets").and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+            ns.join(", ")
+        }
+        "jac__pcb_ripup_nets" => {
+            let ns: Vec<&str> = args.get("nets").and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+            ns.join(", ")
+        }
+        "jac__pcb_set_fab_profile" => args.get("fab").and_then(|x| x.as_str()).unwrap_or("jlcpcb").to_string(),
         "jac__pcb_build_circuit" => {
             let nc = args.get("components").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
             let nw = args.get("wires").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
@@ -3073,6 +3199,10 @@ fn is_mutating_tool(name: &str, args: &Value) -> bool {
         | "jac__pcb_remove_component"
         | "jac__pcb_auto_layout"
         | "jac__pcb_auto_route"
+        | "jac__pcb_place_near_pin"
+        | "jac__pcb_route_nets"
+        | "jac__pcb_ripup_nets"
+        | "jac__pcb_set_fab_profile"
         | "jac__pcb_add_zone"
         | "jac__pcb_import_kicad"
         | "jac__pcb_fab_pack"
