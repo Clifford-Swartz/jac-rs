@@ -5,6 +5,7 @@ members = [
     "crates/jac-ui",
     "crates/jac-panels",
     "crates/jac-app",
+    "crates/jac-router",
 ]
 
 [workspace.package]
