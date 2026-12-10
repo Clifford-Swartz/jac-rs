@@ -185,6 +185,42 @@ fn default_stackup_layers() -> u8 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeepoutZone {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedKicadViolation {
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub x_mm: f32,
+    #[serde(default)]
+    pub y_mm: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedKicadDrc {
+    #[serde(default)]
+    pub kicad_version: String,
+    #[serde(default)]
+    pub errors: usize,
+    #[serde(default)]
+    pub warnings: usize,
+    #[serde(default)]
+    pub unconnected: usize,
+    #[serde(default)]
+    pub violations: Vec<CachedKicadViolation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PcbBoard {
     pub name: String,
     pub width_mm: f32,
@@ -194,6 +230,10 @@ pub struct PcbBoard {
     pub components: Vec<PcbComponent>,
     pub tracks: Vec<PcbTrack>,
     pub vias: Vec<PcbVia>,
+    #[serde(default)]
+    pub keepouts: Vec<KeepoutZone>,
+    #[serde(default)]
+    pub kicad_drc: Option<CachedKicadDrc>,
     pub net_classes: Vec<NetClass>,
     #[serde(default)]
     pub sim_link: Option<SimLink>,
@@ -687,6 +727,8 @@ fn sample_board() -> PcbBoard {
         components,
         tracks,
         vias,
+        keepouts: Vec::new(),
+        kicad_drc: None,
         net_classes,
         sim_link: None,
     }
@@ -849,27 +891,44 @@ impl PcbPanel {
 
     fn run_drc(&mut self) {
         let mut violations = Vec::new();
-        let min_clearance = self.board.net_classes.get(1).map(|c| c.clearance).unwrap_or(0.2);
-        let edge_margin = 1.5f32;
+        let min_clearance = self.board.net_classes.first().map(|c| c.clearance).unwrap_or(0.2);
+        let edge_margin = 0.20f32; // matches KiCad min_copper_edge_clearance (0.20 mm)
 
-        // 1. Components outside board edge margin
+        // 1. Copper pads violating board edge clearance (edge-mounted USB-C / RF antennas are legal!)
         for comp in &self.board.components {
-            let (bw, bh) = comp.world_body_size();
-            if comp.x - bw * 0.5 < edge_margin
-                || comp.y - bh * 0.5 < edge_margin
-                || comp.x + bw * 0.5 > self.board.width_mm - edge_margin
-                || comp.y + bh * 0.5 > self.board.height_mm - edge_margin
-            {
-                violations.push(DrcViolation {
-                    x: comp.x,
-                    y: comp.y,
-                    severity: "WARN",
-                    message: format!("{} courtyard near/outside board edge (<{:.1}mm)", comp.refdes, edge_margin),
-                });
+            let mut comp_flagged = false;
+            for pad in &comp.pads {
+                if pad.net.is_empty() {
+                    continue;
+                }
+                let (px, py) = comp.pad_world_pos(pad);
+                let (pw, ph) = if (comp.rot_deg.round() as i32).rem_euclid(180) == 90 {
+                    (pad.h, pad.w)
+                } else {
+                    (pad.w, pad.h)
+                };
+                if px - pw * 0.5 < edge_margin
+                    || py - ph * 0.5 < edge_margin
+                    || px + pw * 0.5 > self.board.width_mm - edge_margin
+                    || py + ph * 0.5 > self.board.height_mm - edge_margin
+                {
+                    if !comp_flagged {
+                        comp_flagged = true;
+                        violations.push(DrcViolation {
+                            x: px,
+                            y: py,
+                            severity: "WARN",
+                            message: format!(
+                                "{}.{} copper near/outside board edge (<{:.2}mm)",
+                                comp.refdes, pad.num, edge_margin
+                            ),
+                        });
+                    }
+                }
             }
         }
 
-        // 2. Foreign-net track vs pad clearance
+        // 2. Foreign-net track vs rectangular pad edge clearance
         for tr in &self.board.tracks {
             for comp in &self.board.components {
                 for pad in &comp.pads {
@@ -880,8 +939,17 @@ impl PcbPanel {
                         continue;
                     }
                     let (px, py) = comp.pad_world_pos(pad);
-                    let d = point_to_seg_dist(px, py, tr.x1, tr.y1, tr.x2, tr.y2);
-                    let req = tr.width * 0.5 + pad.w.min(pad.h) * 0.5 + min_clearance;
+                    let (pw, ph) = if (comp.rot_deg.round() as i32).rem_euclid(180) == 90 {
+                        (pad.h, pad.w)
+                    } else {
+                        (pad.w, pad.h)
+                    };
+                    let d = seg_to_rect_dist(
+                        tr.x1, tr.y1, tr.x2, tr.y2,
+                        px - pw * 0.5, py - ph * 0.5,
+                        px + pw * 0.5, py + ph * 0.5,
+                    );
+                    let req = tr.width * 0.5 + min_clearance - 0.015;
                     if d < req {
                         violations.push(DrcViolation {
                             x: px,
@@ -2225,7 +2293,32 @@ impl PcbPanel {
                     self.first_fit = true;
                     self.cam_3d.fitted = false;
                     self.status_msg = s;
-                    self.run_drc();
+                    if let Some(kd) = self.board.kicad_drc.clone() {
+                        self.cached_ratsnest = self.compute_ratsnest();
+                        self.cached_ratsnest_gnd_pour = self.show_gnd_pour;
+                        self.drc_violations = kd
+                            .violations
+                            .iter()
+                            .map(|v| DrcViolation {
+                                x: v.x_mm,
+                                y: v.y_mm,
+                                severity: if v.severity.eq_ignore_ascii_case("warning") {
+                                    "WARN"
+                                } else {
+                                    "ERR"
+                                },
+                                message: v.description.clone(),
+                            })
+                            .collect();
+                        if !kd.kicad_version.is_empty() {
+                            self.status_msg = format!(
+                                "{} · KiCad {} DRC: {} err, {} warn, {} unconn",
+                                self.status_msg, kd.kicad_version, kd.errors, kd.warnings, kd.unconnected
+                            );
+                        }
+                    } else {
+                        self.run_drc();
+                    }
                 }
                 SyncMsg::KicadDrc(viols, summary) => {
                     self.syncing = false;
@@ -3360,6 +3453,44 @@ impl PcbPanel {
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(76, 138, 245, 110)),
                 StrokeKind::Inside,
             );
+            // Carve out footprint copper-pour keepout zones (e.g. ESP32 PCB antenna keepout)
+            for ko in &self.board.keepouts {
+                let kmin = self.world_to_screen(rect, ko.x1, ko.y1);
+                let kmax = self.world_to_screen(rect, ko.x2, ko.y2);
+                let krect = Rect::from_min_max(kmin, kmax).intersect(pour_rect);
+                if krect.width() > 2.0 && krect.height() > 2.0 {
+                    // Bare FR-4 fiberglass (zero B.Cu copper pour inside keepout!)
+                    p.rect_filled(krect, CornerRadius::same(2), substrate);
+                    // Subtle warm amber keepout cross-hatch & boundary
+                    let kstep = 12.0_f32;
+                    let mut kx = krect.min.x - krect.height();
+                    let khcol = Color32::from_rgba_unmultiplied(235, 145, 70, 26);
+                    while kx < krect.max.x {
+                        let a = Pos2::new(kx, krect.min.y);
+                        let b = Pos2::new(kx + krect.height(), krect.max.y);
+                        if let Some((ca, cb)) = clip_line_to_rect(a, b, krect) {
+                            p.line_segment([ca, cb], Stroke::new(1.0, khcol));
+                        }
+                        kx += kstep;
+                    }
+                    p.rect_stroke(
+                        krect,
+                        CornerRadius::same(2),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 145, 70, 145)),
+                        StrokeKind::Inside,
+                    );
+                    if krect.width() > 75.0 && krect.height() > 16.0 {
+                        let lbl = if ko.label.is_empty() { "RF KEEPOUT (NO COPPER)" } else { &ko.label };
+                        p.text(
+                            Pos2::new(krect.min.x + 6.0, krect.min.y + 4.0),
+                            Align2::LEFT_TOP,
+                            lbl,
+                            FontId::proportional(9.5),
+                            Color32::from_rgba_unmultiplied(245, 170, 96, 190),
+                        );
+                    }
+                }
+            }
         }
 
         // Board Edge.Cuts gold outline
@@ -4236,6 +4367,29 @@ fn point_to_seg_dist(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f3
     let cx = x1 + t * dx;
     let cy = y1 + t * dy;
     ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+fn seg_to_rect_dist(x1: f32, y1: f32, x2: f32, y2: f32, rx1: f32, ry1: f32, rx2: f32, ry2: f32) -> f32 {
+    // Check if segment intersects rect directly (distance = 0)
+    if clip_line_to_rect(
+        Pos2::new(x1, y1),
+        Pos2::new(x2, y2),
+        Rect::from_min_max(Pos2::new(rx1, ry1), Pos2::new(rx2, ry2)),
+    )
+    .is_some()
+    {
+        return 0.0;
+    }
+    let pt_to_rect = |px: f32, py: f32| -> f32 {
+        let dx = if px < rx1 { rx1 - px } else if px > rx2 { px - rx2 } else { 0.0 };
+        let dy = if py < ry1 { ry1 - py } else if py > ry2 { py - ry2 } else { 0.0 };
+        (dx * dx + dy * dy).sqrt()
+    };
+    let mut best = pt_to_rect(x1, y1).min(pt_to_rect(x2, y2));
+    for (cx, cy) in [(rx1, ry1), (rx2, ry1), (rx2, ry2), (rx1, ry2)] {
+        best = best.min(point_to_seg_dist(cx, cy, x1, y1, x2, y2));
+    }
+    best
 }
 
 fn clip_line_to_rect(a: Pos2, b: Pos2, r: Rect) -> Option<(Pos2, Pos2)> {

@@ -2704,6 +2704,7 @@ async fn execute_tool(
         "jac__pcb_kicad_drc" => {
             match call_pcb_rpc(http, "run_kicad_drc", args).await {
                 Ok(v) => {
+                    emit(tx, wake, UiEvent::PcbUpdated);
                     let compact = json!({
                         "kicad_version": v.get("kicad_version"),
                         "errors": v.get("errors"),
