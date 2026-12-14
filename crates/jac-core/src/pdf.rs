@@ -562,8 +562,26 @@ pub fn pdf_page_count(path: &Path) -> Result<usize> {
 }
 
 #[cfg(not(windows))]
-pub fn pdf_page_count(_path: &Path) -> Result<usize> {
-    Err(anyhow!("Native PDF viewer requires Windows"))
+pub fn pdf_page_count(path: &Path) -> Result<usize> {
+    let out = std::process::Command::new("pdfinfo")
+        .arg(path)
+        .output()
+        .map_err(|e| anyhow!("pdfinfo failed (install poppler-utils): {e}"))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "pdfinfo returned error: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("Pages:") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                return Ok(n);
+            }
+        }
+    }
+    Err(anyhow!("Could not parse Pages count from pdfinfo"))
 }
 
 /// Render a 1-indexed PDF page into RGBA pixels using Apache-2.0 Chromium PDFium in-process
@@ -631,12 +649,60 @@ pub fn render_pdf_page_rgba(
 
 #[cfg(not(windows))]
 pub fn render_pdf_page_rgba(
-    _path: &Path,
-    _page_1idx: usize,
-    _target_width_px: u32,
-    _invert_dark: bool,
+    path: &Path,
+    page_1idx: usize,
+    target_width_px: u32,
+    invert_dark: bool,
 ) -> Result<RenderedPdfPage> {
-    Err(anyhow!("Native WinRT PDF viewer requires Windows"))
+    let page_count = pdf_page_count(path)?;
+    if page_count == 0 {
+        return Err(anyhow!("PDF has 0 pages"));
+    }
+    let page_num = page_1idx.clamp(1, page_count);
+    let dest_w = target_width_px.clamp(320, 2600);
+    let p_str = page_num.to_string();
+    let w_str = dest_w.to_string();
+    let out = std::process::Command::new("pdftoppm")
+        .args([
+            "-png",
+            "-f",
+            &p_str,
+            "-l",
+            &p_str,
+            "-singlefile",
+            "-scale-to-x",
+            &w_str,
+            "-scale-to-y",
+            "-1",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| anyhow!("pdftoppm failed (install poppler-utils): {e}"))?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(anyhow!(
+            "pdftoppm failed rendering page {page_num}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut rgba_img = image::load_from_memory(&out.stdout)?.to_rgba8();
+    let (w, h) = rgba_img.dimensions();
+    if invert_dark {
+        for px in rgba_img.pixels_mut() {
+            let r = 255u8.saturating_sub(px[0]);
+            let g = 255u8.saturating_sub(px[1]);
+            let b = 255u8.saturating_sub(px[2]);
+            px[0] = ((r as u16 * 228) / 255 + 19).min(255) as u8;
+            px[1] = ((g as u16 * 228) / 255 + 23).min(255) as u8;
+            px[2] = ((b as u16 * 228) / 255 + 32).min(255) as u8;
+        }
+    }
+    Ok(RenderedPdfPage {
+        page: page_num,
+        page_count,
+        width: w,
+        height: h,
+        rgba: rgba_img.into_raw(),
+    })
 }
 
 fn pdf_text_cache_path(pdf_path: &Path) -> PathBuf {
@@ -685,6 +751,34 @@ pub fn load_or_extract_pdf_pages(pdf_path: &Path) -> Result<Vec<String>> {
         }
     }
 
+    #[cfg(not(windows))]
+    if let Ok(out) = std::process::Command::new("pdftotext")
+        .arg(pdf_path)
+        .arg("-")
+        .output()
+    {
+        if out.status.success() && !out.stdout.is_empty() {
+            let full_txt = String::from_utf8_lossy(&out.stdout);
+            let mut pages: Vec<String> = full_txt.split('\x0c').map(|s| s.to_string()).collect();
+            if pages.last().is_some_and(|s| s.is_empty()) {
+                pages.pop();
+            }
+            if !pages.is_empty() {
+                if let Some(parent) = cache_p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(
+                    &cache_p,
+                    serde_json::to_string(&CachedPdfText {
+                        size_bytes: meta_size,
+                        pages: pages.clone(),
+                    })?,
+                );
+                return Ok(pages);
+            }
+        }
+    }
+
     let script = r#"
 import json, sys
 from pypdf import PdfReader
@@ -697,7 +791,8 @@ for p in r.pages:
         out.append("")
 print(json.dumps(out))
 "#;
-    let mut cmd = std::process::Command::new("python");
+    let py_cmd = if cfg!(windows) { "python" } else { "python3" };
+    let mut cmd = std::process::Command::new(py_cmd);
     cmd.arg("-c").arg(script).arg(pdf_path);
     #[cfg(windows)]
     {

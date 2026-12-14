@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod cad;
 pub mod capture;
 pub mod context;
@@ -29,6 +30,7 @@ use jac_ui::theme::JacPalette;
 
 #[derive(Default)]
 pub struct PanelDeck {
+    pub browser: browser::BrowserPanel,
     pub projects: projects::ProjectsPanel,
     pub models: models::ModelsPanel,
     pub mcp: mcp::McpPanel,
@@ -55,6 +57,7 @@ impl PanelDeck {
     pub fn ui(&mut self, id: PanelId, ui: &mut egui::Ui, ctx: &mut PanelContext<'_>) {
         match id {
             PanelId::Chat => {}
+            PanelId::Browser => self.browser.ui(ui, ctx),
             PanelId::Projects => self.projects.ui(ui, ctx),
             PanelId::Workflow => self.workflow.ui(ui, ctx),
             PanelId::Models => self.models.ui(ui, ctx),

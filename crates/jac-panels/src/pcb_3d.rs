@@ -615,7 +615,12 @@ fn classify_comp<'a>(board: &'a PcbBoard, c: &'a PcbComponent) -> (&'a str, Opti
     }
     let fp = c.footprint.to_ascii_uppercase();
     let val = c.value.to_ascii_uppercase();
-    if fp.contains("QFP") || fp.contains("QFN") || fp.contains("SOIC") || fp.contains("DIP") || c.pads.len() >= 8 {
+    let ref_u = c.refdes.to_ascii_uppercase();
+    if fp.contains("MOUNTINGHOLE") || (ref_u.starts_with('H') && !fp.contains("HDR") && !fp.contains("PINHEADER")) {
+        ("mounting_hole", None)
+    } else if ref_u.starts_with("BZ") || fp.contains("BUZZER") || val.contains("BUZZER") || val.contains("PIEZO") {
+        ("buzzer", None)
+    } else if fp.contains("QFP") || fp.contains("QFN") || fp.contains("SOIC") || fp.contains("DIP") || fp.contains("SOT") || ref_u.starts_with('U') || c.pads.len() >= 6 {
         ("mcu", None)
     } else if fp.contains("LED") || val.starts_with("LED") || c.refdes.starts_with('D') {
         let col = if val.contains("RED") {
@@ -1369,6 +1374,34 @@ pub fn interact_and_paint_3d(
                         Color32::from_rgb(156, 164, 176),
                         Color32::from_rgb(122, 130, 142),
                         sel_edge,
+                    );
+                }
+                "mounting_hole" => {
+                    pkg_h = 0.05;
+                }
+                "buzzer" => {
+                    pkg_h = 9.2;
+                    emit_cylinder(
+                        &mut faces,
+                        top_part_pass,
+                        &basis,
+                        board_pt(board, comp.x, comp.y, top_z + pkg_h * 0.5),
+                        6.0,
+                        pkg_h,
+                        18,
+                        Color32::from_rgb(32, 36, 44),
+                        Color32::from_rgb(20, 23, 29),
+                    );
+                    emit_cylinder(
+                        &mut faces,
+                        top_part_pass,
+                        &basis,
+                        board_pt(board, comp.x, comp.y, top_z + pkg_h + 0.06),
+                        1.45,
+                        0.12,
+                        12,
+                        Color32::from_rgb(16, 18, 22),
+                        Color32::from_rgb(198, 168, 92),
                     );
                 }
                 "header" => {

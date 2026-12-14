@@ -4,6 +4,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PanelId {
     Chat,
+    Browser,
     Projects,
     Workflow,
     Models,
@@ -25,6 +26,7 @@ pub enum PanelId {
 impl PanelId {
     pub const ALL: &'static [PanelId] = &[
         PanelId::Chat,
+        PanelId::Browser,
         PanelId::Projects,
         PanelId::Workflow,
         PanelId::Models,
@@ -46,6 +48,7 @@ impl PanelId {
     pub fn label(self) -> &'static str {
         match self {
             PanelId::Chat => "Chat",
+            PanelId::Browser => "Browser",
             PanelId::Projects => "Projects",
             PanelId::Workflow => "Workflow",
             PanelId::Models => "Local Models",
@@ -68,6 +71,7 @@ impl PanelId {
     pub fn from_name(s: &str) -> Option<PanelId> {
         match s.trim().to_lowercase().as_str() {
             "chat" => Some(PanelId::Chat),
+            "browser" | "web" | "grok" | "twitter" | "x" | "youtube" => Some(PanelId::Browser),
             "projects" => Some(PanelId::Projects),
             "workflow" => Some(PanelId::Workflow),
             "models" | "local models" => Some(PanelId::Models),
@@ -241,6 +245,22 @@ pub struct ConversationMeta {
     pub message_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VoiceStatus {
+    #[default]
+    Off,
+    Loading,
+    Listening,
+    Speaking,
+    Muted,
+}
+
+impl VoiceStatus {
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     ModelsUpdated {
@@ -305,6 +325,14 @@ pub enum UiEvent {
     Toast(String),
     McpStatusUpdated(Vec<McpServerStatus>),
     ConversationRestored(Vec<TimelineItem>),
+    VoiceState {
+        status: VoiceStatus,
+        detail: Option<String>,
+        rms: f32,
+        step_ms: f32,
+    },
+    VoiceUserTranscript(String),
+    VoiceBargeIn,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,6 +373,13 @@ pub enum UiCommand {
         items: Vec<TimelineItem>,
     },
     RunGpuTune,
+    ToggleVoice {
+        cwd: String,
+        open_panels: Vec<PanelId>,
+    },
+    StopVoice,
+    SetVoiceMuted(bool),
+    VoiceBargeIn,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

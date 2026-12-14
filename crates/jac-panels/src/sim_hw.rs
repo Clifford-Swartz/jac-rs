@@ -196,6 +196,35 @@ pub fn scan_nano_drives() -> Vec<DetectedNanoDrive> {
             }
         }
     }
+    #[cfg(not(windows))]
+    {
+        let user = std::env::var("USER").unwrap_or_default();
+        let mut bases = vec![PathBuf::from("/media"), PathBuf::from("/run/media")];
+        if !user.is_empty() {
+            bases.push(PathBuf::from("/run/media").join(&user));
+            bases.push(PathBuf::from("/media").join(&user));
+        }
+        for base in bases {
+            let Ok(rd) = std::fs::read_dir(&base) else { continue };
+            for ent in rd.flatten() {
+                let root = ent.path();
+                let kit_file = root.join("KIT-INFO.TXT");
+                if kit_file.is_file() {
+                    if let Ok(txt) = std::fs::read_to_string(&kit_file) {
+                        let (kit_name, device, serial) = parse_kit_info(&txt);
+                        if !device.is_empty() && !out.iter().any(|d: &DetectedNanoDrive| d.drive == root) {
+                            out.push(DetectedNanoDrive {
+                                drive: root,
+                                kit_name,
+                                device,
+                                serial,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -220,6 +249,12 @@ fn find_py312() -> String {
     }
     #[cfg(not(windows))]
     {
+        if let Some(home) = dirs::home_dir() {
+            let vpy = home.join("venvs/jac-mcp/bin/python");
+            if vpy.is_file() {
+                return vpy.to_string_lossy().into_owned();
+            }
+        }
         "python3".into()
     }
 }

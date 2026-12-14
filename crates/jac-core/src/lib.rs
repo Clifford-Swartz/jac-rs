@@ -5,11 +5,13 @@ pub mod dfp;
 pub mod job;
 pub mod mcp;
 pub mod microchip;
+pub mod pcb_rules;
 pub mod pdf;
 pub mod relay;
 pub mod storage;
 pub mod strata;
 pub mod types;
+pub mod voice;
 pub mod win_native;
 
 pub fn version() -> &'static str {
@@ -23,10 +25,31 @@ mod tests {
 
     #[test]
     fn all_panels_resolve() {
-        assert_eq!(PanelId::ALL.len(), 17);
+        assert_eq!(PanelId::ALL.len(), 18);
         for &p in PanelId::ALL {
             assert_eq!(PanelId::from_name(p.label()), Some(p), "failed for {:?}", p);
         }
+    }
+
+    #[test]
+    fn voice_prompt_includes_local_tools_and_history() {
+        let hist = vec![
+            serde_json::json!({"role": "user", "content": "hey plato"}),
+            serde_json::json!({"role": "assistant", "content": "hey cliff"}),
+        ];
+        let tools = vec![types::ToolDecl {
+            name: "jac__list_dir".into(),
+            description: "List entries".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let p = voice::build_voice_system_prompt("/home/blackmamba", &[PanelId::Pcb], &hist, &tools);
+        assert!(p.contains("Black Mamba"));
+        assert!(p.contains("<tools>"));
+        assert!(p.contains("jac__list_dir"));
+        assert!(p.contains("User: hey plato"));
+        assert!(p.len() < 1500, "voice prompt should stay compact, got {} chars", p.len());
+        assert_eq!(voice::parse_voice_status("listening"), types::VoiceStatus::Listening);
+        assert_eq!(voice::parse_voice_status("speaking"), types::VoiceStatus::Speaking);
     }
 
     #[test]

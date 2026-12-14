@@ -253,6 +253,18 @@ fn detect_gpu_name() -> String {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn detect_gpu_name() -> String {
+    if let Ok(out) = std::process::Command::new("lspci").output() {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        for line in txt.lines() {
+            if (line.contains("VGA") || line.contains("Display"))
+                && (line.contains("RX ") || line.contains("RTX ") || line.contains("Radeon") || line.contains("NVIDIA"))
+            {
+                if let Some((_, rhs)) = line.split_once(": ") {
+                    return rhs.trim().to_string();
+                }
+            }
+        }
+    }
     String::new()
 }
 

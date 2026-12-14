@@ -481,6 +481,12 @@ fn find_pp_python() -> String {
     }
     #[cfg(not(windows))]
     {
+        if let Some(home) = dirs::home_dir() {
+            let vpy = home.join("venvs/jac-mcp/bin/python");
+            if vpy.is_file() {
+                return vpy.to_string_lossy().into_owned();
+            }
+        }
         "python3".into()
     }
 }
@@ -685,9 +691,12 @@ fn find_pp_repo(override_path: Option<&PathBuf>) -> Option<PathBuf> {
     // Prefer the primary 840-board / 3,196-chip Desktop/Projects/Peripheral Pretender repo
     // ahead of older worktrees such as E:\pp-wt\jac-renode.
     if let Some(home) = dirs::home_dir() {
+        cands.push(home.join("Projects").join("Peripheral Pretender"));
+        cands.push(home.join("Projects").join("peripheral-pretender"));
         cands.push(home.join("Desktop").join("Projects").join("Peripheral Pretender"));
         cands.push(home.join("Desktop").join("Projects").join("peripheral-pretender"));
     }
+    cands.push(PathBuf::from("/vault/Projects/Peripheral Pretender"));
     cands.push(PathBuf::from(r"E:\pp-wt\jac-renode"));
     cands
         .into_iter()
@@ -699,6 +708,33 @@ fn find_renode_exe() -> Option<PathBuf> {
         let p = PathBuf::from(env_r);
         if p.is_file() {
             return Some(p);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            for cand in [
+                home.join(".local/bin/renode"),
+                home.join("Applications/renode/renode"),
+            ] {
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        for sys_cand in ["/usr/local/bin/renode", "/usr/bin/renode", "/opt/renode/renode"] {
+            let p = PathBuf::from(sys_cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let p = dir.join("renode");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
         }
     }
     let root = PathBuf::from(r"C:\pp\renode");

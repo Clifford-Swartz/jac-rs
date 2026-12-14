@@ -147,21 +147,32 @@ fn dfp_roots() -> Vec<PathBuf> {
         if p.is_dir() {
             roots.push(p);
         }
+        let jac_dl = home.join(".jac").join("pp_downloads");
+        if jac_dl.is_dir() {
+            roots.push(jac_dl);
+        }
     }
-    let mplab_base = PathBuf::from(r"C:\Program Files\Microchip\MPLABX");
-    if let Ok(rd) = std::fs::read_dir(&mplab_base) {
-        let mut vers: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path().join("packs"))
-            .filter(|p| p.is_dir())
-            .collect();
-        vers.sort();
-        vers.reverse();
-        roots.extend(vers);
+    for base_str in [r"C:\Program Files\Microchip\MPLABX", "/opt/microchip/mplabx"] {
+        let mplab_base = PathBuf::from(base_str);
+        if let Ok(rd) = std::fs::read_dir(&mplab_base) {
+            let mut vers: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("packs"))
+                .filter(|p| p.is_dir())
+                .collect();
+            vers.sort();
+            vers.reverse();
+            roots.extend(vers);
+        }
     }
-    let pp_dl = PathBuf::from(r"C:\pp\downloads");
-    if pp_dl.is_dir() {
-        roots.push(pp_dl);
+    for dl_str in [
+        r"C:\pp\downloads",
+        "/vault/WindowsArchive/c_rescue/root_c/pp/downloads",
+    ] {
+        let pp_dl = PathBuf::from(dl_str);
+        if pp_dl.is_dir() && !roots.contains(&pp_dl) {
+            roots.push(pp_dl);
+        }
     }
     roots
 }

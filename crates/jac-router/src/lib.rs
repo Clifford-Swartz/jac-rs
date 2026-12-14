@@ -720,7 +720,7 @@ fn astar_route_nlayer(
         }
     }
 
-    // 6) Differential-pair partner coupling attraction
+    // 6) Differential-pair partner coupling attraction OR 3W parallel bus-hugging river bundles
     if let Some(psegs) = opts.partner_segs {
         for s in psegs {
             grid.add_attract_ring(
@@ -732,6 +732,11 @@ fn astar_route_nlayer(
                 opts.partner_pitch_w,
                 0.32,
             );
+        }
+    } else if !opts.soft_foreign && foreign_segs.len() <= 240 {
+        for s in foreign_segs {
+            let hug_pitch = s.hw + half_w + min_clr + 3.0;
+            grid.add_attract_ring(s.layer as usize, s.ax, s.ay, s.bx, s.by, hug_pitch, 0.14);
         }
     }
 
@@ -903,7 +908,13 @@ fn astar_route_nlayer(
         goal_coords.push((gx, gy));
     }
 
-    let h_mul = if opts.partner_segs.is_some() { 0.68 } else { 1.0 };
+    let h_mul = if opts.partner_segs.is_some() {
+        0.68
+    } else if !opts.soft_foreign && !foreign_segs.is_empty() {
+        0.85
+    } else {
+        1.0
+    };
     let h_score = |gx: i32, gy: i32| -> f64 {
         let mut best = f64::INFINITY;
         for &(tx, ty) in &goal_coords {

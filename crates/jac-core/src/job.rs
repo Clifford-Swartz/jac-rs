@@ -92,7 +92,10 @@ mod imp {
 
         pub fn assign_pid(&self, pid: u32) -> bool {
             if let Ok(mut g) = self.pids.lock() {
-                g.push(pid);
+                g.retain(|&p| unsafe { libc::kill(p as i32, 0) == 0 });
+                if !g.contains(&pid) {
+                    g.push(pid);
+                }
             }
             true
         }
@@ -100,9 +103,11 @@ mod imp {
         pub fn terminate_all(&self) {
             if let Ok(mut g) = self.pids.lock() {
                 for pid in g.drain(..) {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status();
+                    unsafe {
+                        if libc::kill(pid as i32, 0) == 0 {
+                            let _ = libc::kill(pid as i32, libc::SIGTERM);
+                        }
+                    }
                 }
             }
         }

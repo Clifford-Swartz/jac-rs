@@ -1,6 +1,10 @@
-use anyhow::{anyhow, Result};
+#[cfg(not(target_os = "linux"))]
+use anyhow::anyhow;
+use anyhow::Result;
+#[cfg(windows)]
 use image::{ImageBuffer, Rgba};
 use std::path::Path;
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -188,9 +192,14 @@ pub fn capture_screen_and_ocr(out_path: &Path, _run_ocr: bool) -> Result<Capture
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub fn capture_screen_and_ocr(out_path: &Path, run_ocr: bool) -> Result<CaptureResult> {
+    crate::desktop::linux_capture_screen_for_ocr(out_path, run_ocr)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn capture_screen_and_ocr(_out_path: &Path, _run_ocr: bool) -> Result<CaptureResult> {
-    Err(anyhow!("Native screen capture only implemented on Windows and macOS"))
+    Err(anyhow!("Native screen capture not implemented on this OS"))
 }
 
 pub fn format_ocr_report(res: &CaptureResult, max_lines: usize) -> String {

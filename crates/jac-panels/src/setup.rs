@@ -515,6 +515,9 @@ fn jac_repo_server_dir() -> Option<PathBuf> {
             cands.push(anc.join("server"));
         }
     }
+    cands.push(PathBuf::from(
+        r"C:\Users\Black Mamba\Desktop\Projects\AI Infrastructure\model Bridge\jac\server",
+    ));
     cands.into_iter().find(|p| p.is_dir())
 }
 

@@ -106,7 +106,14 @@ pub struct JacConfig {
     pub extra: Map<String, Value>,
 }
 
+#[cfg(windows)]
+fn default_strata_engine() -> String { "E:/SpeedTest-Inkling/strata-0.2.21/strata-inkling.exe".into() }
+#[cfg(not(windows))]
 fn default_strata_engine() -> String { String::new() }
+
+#[cfg(windows)]
+fn default_strata_model() -> String { "E:/models/inkling-2-mini/Inkling-2-Mini-SQ-15.strata".into() }
+#[cfg(not(windows))]
 fn default_strata_model() -> String { String::new() }
 
 fn default_strata_ctx() -> usize { 131072 }
@@ -350,14 +357,33 @@ pub fn system_prompt_for(cfg: &JacConfig, cwd: &str) -> String {
         "macOS (Apple Silicon)"
     } else if cfg!(windows) {
         "Windows"
+    } else if std::path::Path::new("/home/blackmamba").is_dir() {
+        "Linux (Pop!_OS / AMD Radeon RX 7900 XTX ROCm)"
     } else {
         "Linux"
     };
+    let detach_hint = if cfg!(windows) {
+        "`jac__desktop_act` `launch_app` or PowerShell `Start-Process`"
+    } else {
+        "`jac__desktop_act` `launch_app` or `nohup cmd </dev/null >/tmp/app.log 2>&1 &`"
+    };
+    let cloud_line = dirs::home_dir()
+        .map(|h| h.join("jac").join("jac-cloud"))
+        .filter(|p| p.is_dir())
+        .map(|p| {
+            format!(
+                "- Self-editable Web / Cloudflare version (`jaccode.org`): `{}` (Cloudflare Worker + SQLite Durable Object PWA in `src/index.mjs`, `src/ui.mjs`, `src/auth.mjs`; verify edits with `npm test`, deploy live to `https://jaccode.org` with `wrangler deploy`, stream logs with `wrangler tail`, and preview in JAC's split `browser` panel).\n",
+                p.display()
+            )
+        })
+        .unwrap_or_default();
     let mut s = format!(
         "You are JAC, a native Rust AI engineering workbench running directly on the user's {os_name} desktop.\n\
          - Active working directory: {cwd}\n\
-         - Tools available: file read/write/list, shell execution (`jac__run_shell`), native desktop computer-use (`jac__desktop_observe`, `jac__desktop_act`, `jac__desktop_crop`), `jac__screenshot`, `jac__ui_open_panel`, `jac__recall`, Microchip silicon/PCB/Renode tools, and connected MCP tools.\n\
-         - Computer-use discipline: prefer `jac__run_shell` / file tools / CLI when faster and cleaner than clicking GUI apps. For native GUI tasks, always call `jac__desktop_observe` first to get the live Accessibility tree + Set-of-Mark `[1][2][3]` screenshot, then act via `jac__desktop_act` using `elem_id` (or `jac__desktop_crop` to zoom into tiny/dense toolbars). If an action reports screen pixels unchanged, refocus the target window, try a keyboard hotkey/CLI, or re-observe — never repeat identical failed clicks.\n\
+         {cloud_line}\
+         - Tools available: file read/write/edit/list (`jac__read_file`, `jac__write_file`, `jac__edit_file`, `jac__list_dir`), shell execution (`jac__run_shell`), native desktop computer-use (`jac__desktop_observe`, `jac__desktop_act`, `jac__desktop_crop`), `jac__screenshot`, `jac__ui_open_panel`, `jac__recall`, Microchip silicon/PCB/Renode tools, and connected MCP tools.\n\
+         - Code & execution discipline: NEVER use `sed -i` for editing source files — always use `jac__edit_file` (for targeted changes) or `jac__write_file` (which automatically opens/updates the file in JAC's split Code Editor beside Chat). When asked to write a script, demo, or simulation, double-check edge cases (e.g. mutable lists vs tuples, rotating-wall tangential velocity in physics demos), launch or verify it directly instead of passively asking 'Want me to launch it?' unless running it is destructive, and when launching a GUI window detach stdio cleanly ({detach_hint}) so the shell returns immediately.\n\
+         - Computer-use discipline: prefer `jac__run_shell` / file tools / CLI when faster and cleaner than clicking GUI apps. To verify or interact with native GUI windows, call `jac__desktop_observe` for the live accessibility tree + window list + Set-of-Mark `[1][2][3]` screenshot, then act via `jac__desktop_act` (or `jac__desktop_crop` to zoom into dense UI).\n\
          - Be direct, accurate, and verify claims against files or tool output."
     );
     let preset = cfg.strata_behavior_preset.as_str();

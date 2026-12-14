@@ -6,7 +6,7 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Color32, CornerRadius, FontId, RichText, Stroke, StrokeKind, Ui, Vec2};
 use jac_core::types::{
     ConversationMeta, EffortMode, ModelEntry, PermissionMode, TimelineItem, TimelineKind,
-    ToolStatus,
+    ToolStatus, VoiceStatus,
 };
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use std::collections::hash_map::DefaultHasher;
@@ -43,6 +43,9 @@ pub enum ChatAction {
         title: String,
     },
     DeleteConversation(String),
+    ToggleVoice,
+    ToggleVoiceMute,
+    VoiceBargeIn,
 }
 
 pub struct ChatState {
@@ -61,12 +64,18 @@ pub struct ChatState {
     pub renaming_conv_id: Option<String>,
     pub rename_draft: String,
     pub rename_focus_req: bool,
+    pub composer_focus_req: bool,
     pub effort: EffortMode,
     pub active_effort_label: Option<String>,
     pub permission: PermissionMode,
     pub or_remaining: Option<f64>,
     pub strata_loaded: bool,
     pub strata_tok_s: Option<f32>,
+    pub voice_status: VoiceStatus,
+    pub voice_detail: Option<String>,
+    pub voice_rms: f32,
+    pub voice_step_ms: f32,
+    pub voice_turn_start_idx: Option<usize>,
     pub greeting: &'static str,
     pub scroll_to_bottom: bool,
     scrolled_up: bool,
@@ -99,12 +108,18 @@ impl ChatState {
             renaming_conv_id: None,
             rename_draft: String::new(),
             rename_focus_req: false,
+            composer_focus_req: true,
             effort,
             active_effort_label: None,
             permission: PermissionMode::Bypass,
             or_remaining: None,
             strata_loaded: false,
             strata_tok_s: None,
+            voice_status: VoiceStatus::Off,
+            voice_detail: None,
+            voice_rms: 0.0,
+            voice_step_ms: 0.0,
+            voice_turn_start_idx: None,
             greeting: GREETINGS[1],
             scroll_to_bottom: false,
             scrolled_up: false,
@@ -164,6 +179,54 @@ impl ChatState {
         self.scroll_to_bottom = true;
     }
 
+    /// Insert a spoken user transcript cleanly into the unified timeline.
+    /// Because 80 ms full-duplex Plato often starts answering before background Whisper's
+    /// 480 ms silence pause finishes, we splice the User bubble right *before* the active
+    /// assistant turn so the conversation always reads chronologically (User above Plato).
+    pub fn push_voice_user(&mut self, text: String) {
+        let now = jac_core::types::now_epoch_ms();
+        let item = TimelineItem {
+            id: format!("vu-{}-{}", now, self.items.len()),
+            kind: TimelineKind::User {
+                text,
+                images: Vec::new(),
+            },
+            started_at_ms: Some(now),
+            ended_at_ms: Some(now),
+        };
+        if let Some(idx) = self.voice_turn_start_idx {
+            if idx <= self.items.len() {
+                self.items.insert(idx, item);
+                self.voice_turn_start_idx = Some(idx + 1);
+                self.scroll_to_bottom = true;
+                return;
+            }
+        }
+        // Also handle the case where Plato finished a very short turn just before Whisper printed
+        if let Some(last) = self.items.last() {
+            let recent = last
+                .started_at_ms
+                .map(|t| now.saturating_sub(t) <= 3500)
+                .unwrap_or(false);
+            if recent && matches!(last.kind, TimelineKind::Assistant { .. }) {
+                let insert_at = self.items.len() - 1;
+                let prev_is_user = insert_at > 0
+                    && matches!(self.items[insert_at - 1].kind, TimelineKind::User { .. })
+                    && self.items[insert_at - 1]
+                        .started_at_ms
+                        .map(|t| now.saturating_sub(t) <= 6000)
+                        .unwrap_or(false);
+                if !prev_is_user {
+                    self.items.insert(insert_at, item);
+                    self.scroll_to_bottom = true;
+                    return;
+                }
+            }
+        }
+        self.items.push(item);
+        self.scroll_to_bottom = true;
+    }
+
     pub fn push_thinking_delta(&mut self, delta: &str) {
         let now = jac_core::types::now_epoch_ms();
         if let Some(last) = self.items.last_mut() {
@@ -203,11 +266,14 @@ impl ChatState {
     pub fn push_text_delta(&mut self, delta: &str) {
         self.finish_thinking();
         let now = jac_core::types::now_epoch_ms();
-        if let Some(last) = self.items.last_mut() {
-            if let TimelineKind::Assistant { text } = &mut last.kind {
-                text.push_str(delta);
-                last.ended_at_ms = Some(now);
-                return;
+        let starting_fresh_voice_turn = self.voice_turn_start_idx == Some(self.items.len());
+        if !starting_fresh_voice_turn {
+            if let Some(last) = self.items.last_mut() {
+                if let TimelineKind::Assistant { text } = &mut last.kind {
+                    text.push_str(delta);
+                    last.ended_at_ms = Some(now);
+                    return;
+                }
             }
         }
         self.items.push(TimelineItem {
@@ -288,10 +354,13 @@ impl ChatState {
         let mut action = None;
         let time = ui.input(|i| i.time);
 
-        // Request smooth animation repaint ONLY while streaming (zero idle repaint storm!).
+        // Request smooth animation repaint ONLY while streaming or Voice is active (zero idle repaint storm!).
         if self.streaming {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
+        } else if self.voice_status.is_active() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
         }
         // Expire finished "Copied!" toasts and repaint only while a toast is still active.
         self.copied_until.retain(|_, until| *until > time);
@@ -547,7 +616,8 @@ impl ChatState {
             }
         } else {
             let jump_btn_h = if self.scrolled_up { 28.0 } else { 0.0 };
-            let composer_reserve = 112.0 + jump_btn_h;
+            let voice_ribbon_h = if self.voice_status.is_active() { 32.0 } else { 0.0 };
+            let composer_reserve = 112.0 + voice_ribbon_h + jump_btn_h;
             let scroll_h = (ui.available_height() - composer_reserve).max(120.0);
 
             let scroll_out = egui::ScrollArea::vertical()
@@ -1045,9 +1115,19 @@ impl ChatState {
 
         ui.horizontal(|ui| {
             ui.add_space(side);
-            let border_col = match self.permission {
-                PermissionMode::Bypass => pal.amber.gamma_multiply(0.32).lerp_to_gamma(pal.border_strong, 0.6),
-                _ => pal.border_strong,
+            let border_col = if self.voice_status.is_active() {
+                match self.voice_status {
+                    VoiceStatus::Speaking => pal.violet.gamma_multiply(0.65),
+                    VoiceStatus::Listening => pal.success.gamma_multiply(0.55),
+                    VoiceStatus::Loading => pal.amber.gamma_multiply(0.55),
+                    VoiceStatus::Muted => pal.dim.gamma_multiply(0.45),
+                    VoiceStatus::Off => pal.border_strong,
+                }
+            } else {
+                match self.permission {
+                    PermissionMode::Bypass => pal.amber.gamma_multiply(0.32).lerp_to_gamma(pal.border_strong, 0.6),
+                    _ => pal.border_strong,
+                }
             };
             let inner_w = (box_w - 28.0).max(110.0);
             egui::Frame::NONE
@@ -1058,6 +1138,112 @@ impl ChatState {
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(inner_w);
+
+                        // Live Full-Duplex Voice Ribbon (only rendered while Voice is active)
+                        if self.voice_status.is_active() {
+                            let time = ui.input(|i| i.time) as f32;
+                            let (dot_col, status_txt) = match self.voice_status {
+                                VoiceStatus::Loading => (
+                                    pal.amber,
+                                    self.voice_detail
+                                        .clone()
+                                        .unwrap_or_else(|| "Loading Plato 80ms Voice…".into()),
+                                ),
+                                VoiceStatus::Listening => {
+                                    let ms = if self.voice_step_ms > 0.5 {
+                                        format!(" · {:.0}ms", self.voice_step_ms)
+                                    } else {
+                                        String::new()
+                                    };
+                                    (pal.success, format!("Plato Voice live · Listening{ms}"))
+                                }
+                                VoiceStatus::Speaking => {
+                                    (pal.violet, "Plato speaking · Talk anytime to interrupt".into())
+                                }
+                                VoiceStatus::Muted => (pal.dim, "Plato Voice · Mic muted".into()),
+                                VoiceStatus::Off => (pal.dim, String::new()),
+                            };
+                            egui::Frame::NONE
+                                .fill(dot_col.gamma_multiply(0.09))
+                                .stroke(Stroke::new(1.0_f32, dot_col.gamma_multiply(0.28)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(9, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.set_width((inner_w - 18.0).max(80.0));
+                                        ui.spacing_mut().item_spacing.x = 7.0;
+                                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                        let pulse = if matches!(self.voice_status, VoiceStatus::Loading | VoiceStatus::Speaking) {
+                                            0.55 + 0.45 * (time * 4.5).sin().abs()
+                                        } else {
+                                            1.0
+                                        };
+                                        ui.painter().circle_filled(dr.center(), 3.6, dot_col.gamma_multiply(pulse));
+
+                                        // Mini 5-bar live voice activity meter
+                                        let (mr, _) = ui.allocate_exact_size(Vec2::new(22.0, 12.0), egui::Sense::hover());
+                                        let level = if self.voice_status == VoiceStatus::Speaking {
+                                            0.55 + 0.35 * (time * 8.0).sin().abs()
+                                        } else if self.voice_status == VoiceStatus::Listening {
+                                            (self.voice_rms * 7.5).clamp(0.12, 1.0)
+                                        } else {
+                                            0.12
+                                        };
+                                        for i in 0..5 {
+                                            let phase = (time * 6.5 + i as f32 * 1.1).sin().abs();
+                                            let h = (2.5 + 9.0 * level * (0.45 + 0.55 * phase)).clamp(2.5, 11.5);
+                                            let x = mr.left() + i as f32 * 4.5 + 1.5;
+                                            let bar = egui::Rect::from_center_size(
+                                                egui::pos2(x, mr.center().y),
+                                                Vec2::new(2.4, h),
+                                            );
+                                            ui.painter().rect_filled(bar, CornerRadius::same(1), dot_col);
+                                        }
+
+                                        ui.label(RichText::new(status_txt).size(11.0).color(pal.fg.gamma_multiply(0.92)));
+
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let end_btn = egui::Button::new(
+                                                RichText::new("End").size(10.5).color(Color32::from_rgb(248, 113, 113)),
+                                            )
+                                            .fill(Color32::from_rgb(239, 68, 68).gamma_multiply(0.14))
+                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68).gamma_multiply(0.35)))
+                                            .corner_radius(999.0);
+                                            if ui.add(end_btn).on_hover_text("Stop Plato Voice & free GPU VRAM").clicked() {
+                                                action = Some(ChatAction::ToggleVoice);
+                                            }
+
+                                            if matches!(self.voice_status, VoiceStatus::Listening | VoiceStatus::Muted | VoiceStatus::Speaking) {
+                                                let is_muted = self.voice_status == VoiceStatus::Muted;
+                                                let mute_lbl = if is_muted { "Unmute" } else { "Mute" };
+                                                let mute_btn = egui::Button::new(
+                                                    RichText::new(mute_lbl).size(10.5).color(if is_muted { pal.amber } else { pal.dim }),
+                                                )
+                                                .fill(pal.surface)
+                                                .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                                                .corner_radius(999.0);
+                                                if ui.add(mute_btn).clicked() {
+                                                    action = Some(ChatAction::ToggleVoiceMute);
+                                                }
+                                            }
+
+                                            if self.voice_status == VoiceStatus::Speaking {
+                                                let cut_btn = egui::Button::new(
+                                                    RichText::new("Cut off").size(10.5).color(pal.violet),
+                                                )
+                                                .fill(pal.violet.gamma_multiply(0.14))
+                                                .stroke(Stroke::new(1.0_f32, pal.violet.gamma_multiply(0.4)))
+                                                .corner_radius(999.0);
+                                                if ui.add(cut_btn).on_hover_text("Interrupt Plato immediately").clicked() {
+                                                    action = Some(ChatAction::VoiceBargeIn);
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+
                         let composer_id = ui.make_persistent_id("jac_chat_composer_input");
                         let composer_focused = ui.memory(|m| m.focused() == Some(composer_id));
                         // Consume plain Enter BEFORE TextEdit runs so Enter-to-send never splits
@@ -1067,19 +1253,25 @@ impl ChatState {
                         } else {
                             false
                         };
+                        let hint = if self.voice_status.is_active() {
+                            "Talk into your AirPods, or type here seamlessly…"
+                        } else {
+                            "Ask JAC anything… (/ for commands)"
+                        };
                         let edit_resp = ui.add(
                             egui::TextEdit::multiline(&mut self.draft)
                                 .id(composer_id)
-                                .hint_text(
-                                    RichText::new("Ask JAC anything… (/ for commands)")
-                                        .color(pal.dim),
-                                )
+                                .hint_text(RichText::new(hint).color(pal.dim))
                                 .text_color(pal.fg)
                                 .desired_rows(2)
                                 .desired_width(inner_w)
                                 .frame(false)
                                 .font(FontId::proportional((m.body_size - 0.5).max(12.0))),
                         );
+                        if self.composer_focus_req && !self.model_picker_open && self.renaming_conv_id.is_none() {
+                            edit_resp.request_focus();
+                            self.composer_focus_req = false;
+                        }
 
                     if !self.attached_images.is_empty() {
                         ui.horizontal_wrapped(|ui| {
@@ -1217,6 +1409,82 @@ impl ChatState {
                                     for f in files {
                                         self.attached_images.push(f.display().to_string());
                                     }
+                                }
+                            }
+
+                            // Crisp 80 ms Plato Full-Duplex Voice toggle button
+                            let (vr, vresp) = ui.allocate_exact_size(Vec2::new(66.0, 26.0), egui::Sense::click());
+                            let (v_fg, v_bg, v_stroke, v_icon, v_lbl) = match self.voice_status {
+                                VoiceStatus::Off => (
+                                    if vresp.hovered() { pal.fg } else { pal.dim },
+                                    if vresp.hovered() { pal.surface_hover } else { pal.tool_bg },
+                                    pal.border_strong,
+                                    Icon::Mic,
+                                    "Voice",
+                                ),
+                                VoiceStatus::Loading => (
+                                    pal.amber,
+                                    pal.amber.gamma_multiply(0.14),
+                                    pal.amber.gamma_multiply(0.55),
+                                    Icon::Mic,
+                                    "Load…",
+                                ),
+                                VoiceStatus::Listening => (
+                                    pal.success,
+                                    pal.success.gamma_multiply(0.16),
+                                    pal.success.gamma_multiply(0.65),
+                                    Icon::Mic,
+                                    "Live",
+                                ),
+                                VoiceStatus::Speaking => (
+                                    pal.violet,
+                                    pal.violet.gamma_multiply(0.18),
+                                    pal.violet.gamma_multiply(0.75),
+                                    Icon::Mic,
+                                    "Talk",
+                                ),
+                                VoiceStatus::Muted => (
+                                    pal.amber,
+                                    pal.amber.gamma_multiply(0.12),
+                                    pal.amber.gamma_multiply(0.45),
+                                    Icon::MicOff,
+                                    "Muted",
+                                ),
+                            };
+                            ui.painter().rect_filled(vr, CornerRadius::same(13), v_bg);
+                            ui.painter().rect_stroke(vr, CornerRadius::same(13), Stroke::new(1.0_f32, v_stroke), StrokeKind::Inside);
+                            paint_icon(
+                                ui.painter(),
+                                v_icon,
+                                egui::pos2(vr.left() + 14.0, vr.center().y),
+                                12.5,
+                                v_fg,
+                            );
+                            ui.painter().text(
+                                egui::pos2(vr.left() + 24.0, vr.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                v_lbl,
+                                FontId::proportional(11.5),
+                                v_fg,
+                            );
+                            let v_tip = match self.voice_status {
+                                VoiceStatus::Off => "Start 80 ms Plato Full-Duplex Voice (AirPods — auto-frees Plato-v4 VRAM)",
+                                VoiceStatus::Loading => "Click to cancel Plato Voice loading",
+                                VoiceStatus::Muted => "Click to unmute mic · Right-click to end Voice",
+                                _ => "Click to end Plato Voice & free VRAM · Right-click to mute/unmute mic",
+                            };
+                            let vresp = vresp.on_hover_text(v_tip);
+                            if vresp.clicked() {
+                                if self.voice_status == VoiceStatus::Muted {
+                                    action = Some(ChatAction::ToggleVoiceMute);
+                                } else {
+                                    action = Some(ChatAction::ToggleVoice);
+                                }
+                            } else if vresp.secondary_clicked() && self.voice_status.is_active() {
+                                if self.voice_status == VoiceStatus::Muted {
+                                    action = Some(ChatAction::ToggleVoice);
+                                } else {
+                                    action = Some(ChatAction::ToggleVoiceMute);
                                 }
                             }
                         });

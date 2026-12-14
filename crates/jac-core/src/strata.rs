@@ -785,8 +785,17 @@ pub struct StrataHttpSpec {
 fn friendly_strata_http_label(model_name: &str, stem: &str) -> (String, u8) {
     let low = format!("{model_name} {stem}").to_lowercase();
     if low.contains("qwen4") {
+        if low.contains("swift-plato-v4-hip") || low.contains("swift_plato_v4_hip") {
+            return ("Qwen4 35B-A3B · Swift-Plato v4 HIP (ROCm 7.14)".into(), 0);
+        }
+        if low.contains("swift-hip") || low.contains("swift_hip") {
+            return ("Qwen4 35B-A3B · Swift HIP (ROCm 7.14)".into(), 1);
+        }
+        if low.contains("plato-v4-hip") || low.contains("plato_v4_hip") {
+            return ("Qwen4 35B-A3B · Plato v4 HIP (ROCm 7.14)".into(), 2);
+        }
         if low.contains("plato-v4-heretic") || low.contains("plato_v4_heretic") {
-            return ("Qwen4 35B-A3B · Plato v4 Heretic".into(), 0);
+            return ("Qwen4 35B-A3B · Plato v4 Heretic".into(), 1);
         }
         if low.contains("plato-v4") || low.contains("plato_v4") {
             return ("Qwen4 35B-A3B · Plato v4 Clean".into(), 1);
@@ -816,6 +825,15 @@ pub fn discover_strata_http_configs(cfg: &JacConfig) -> Vec<StrataHttpSpec> {
                 if cand.is_dir() && !dirs.iter().any(|d| d == &cand) {
                     dirs.push(cand);
                 }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            let hip_dir = home.join("qwen4_fast_hip");
+            if hip_dir.is_dir() && !dirs.iter().any(|d| d == &hip_dir) {
+                dirs.push(hip_dir);
             }
         }
     }
@@ -1006,6 +1024,11 @@ pub fn resolve_llama_reasoning_effort(
     supported_levels: Option<&[String]>,
 ) -> Option<String> {
     if matches!(effort, EffortMode::Auto) {
+        if let Some(levels) = supported_levels {
+            if let Some(matched) = levels.iter().find(|l| l.eq_ignore_ascii_case("auto")) {
+                return Some(matched.clone());
+            }
+        }
         return None;
     }
     if matches!(supported_levels, Some([])) {
@@ -1238,11 +1261,6 @@ impl StrataHttpRuntime {
         let raw = std::fs::read_to_string(config_path)
             .with_context(|| format!("Reading Strata config {}", config_path.display()))?;
         let v: Value = serde_json::from_str(&raw).context("Parsing Strata config JSON")?;
-        let ctrl_dir = std::path::PathBuf::from(
-            v.get("cwd")
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| anyhow!("Strata config missing `cwd`"))?,
-        );
         let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(18881) as u16;
         let model_name = v
             .get("model_name")
@@ -1250,11 +1268,111 @@ impl StrataHttpRuntime {
             .unwrap_or("qwen4-35b-a3b")
             .to_string();
 
+        // Native Linux/Unix qwen4_fast_hip launcher script support (e.g. start_plato_v4_hip_linux.sh)
+        if v.get("backend").and_then(|x| x.as_str()) == Some("qwen4_fast_hip") {
+            let keep_warm = v.get("keep_warm").and_then(|x| x.as_bool()).unwrap_or(false);
+            // Instant 0.00s attach if a warm standby server is already live on :port!
+            if probe_strata_http_ready(port) {
+                return Ok(Self {
+                    proc: None,
+                    config_path: config_path.to_path_buf(),
+                    model_name,
+                    port,
+                    is_gguf: false,
+                    supports_vision: false,
+                    reasoning_effort_levels: None,
+                    last_used: Instant::now(),
+                });
+            }
+            let exe = v
+                .get("exe")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| anyhow!("qwen4_fast_hip config missing `exe`"))?;
+            let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("hybrid");
+            let mut cmd = Command::new("bash");
+            cmd.arg(exe)
+                .arg(port.to_string())
+                .arg(mode)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(if keep_warm { Stdio::null() } else { Stdio::piped() });
+            #[cfg(unix)]
+            if keep_warm {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            if let Some(cwd) = v.get("cwd").and_then(|x| x.as_str()) {
+                if Path::new(cwd).is_dir() {
+                    cmd.current_dir(cwd);
+                }
+            }
+            let mut proc = cmd
+                .spawn()
+                .with_context(|| format!("Spawning qwen4_fast_hip launcher {exe}"))?;
+            if !keep_warm {
+                crate::job::assign_to_global_job(proc.id());
+            }
+            let (stderr_ring, stderr_log) = match proc.stderr.take() {
+                Some(se) => spawn_stderr_collector(se, "qwen4-fast-hip.log"),
+                None => (Arc::new(SyncMutex::new(VecDeque::new())), None),
+            };
+            let mut rt = Self {
+                proc: Some(proc),
+                config_path: config_path.to_path_buf(),
+                model_name,
+                port,
+                is_gguf: false,
+                supports_vision: false,
+                reasoning_effort_levels: None,
+                last_used: Instant::now(),
+            };
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                if Instant::now() >= deadline {
+                    rt.shutdown();
+                    let tail = stderr_tail_summary(&stderr_ring, stderr_log.as_deref());
+                    return Err(anyhow!(
+                        "Timed out waiting for qwen4_fast_hip on :{port}{}{}",
+                        if tail.is_empty() { "" } else { " | " },
+                        tail
+                    ));
+                }
+                if let Some(status) = rt.try_exit_status() {
+                    std::thread::sleep(Duration::from_millis(40));
+                    let tail = stderr_tail_summary(&stderr_ring, stderr_log.as_deref());
+                    return Err(anyhow!(
+                        "qwen4_fast_hip exited before ready on :{port} (status={:?}{}{})",
+                        status.code(),
+                        if tail.is_empty() { "" } else { "; " },
+                        tail
+                    ));
+                }
+                if probe_strata_http_ready(port) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if keep_warm {
+                // Hand off ownership so closing JAC leaves the warm-standby server alive (it auto-unloads VRAM when idle)
+                rt.proc = None;
+            }
+            rt.last_used = Instant::now();
+            return Ok(rt);
+        }
+
+        let ctrl_dir = std::path::PathBuf::from(
+            v.get("cwd")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| anyhow!("Strata config missing `cwd`"))?,
+        );
+
         let py_bundled = ctrl_dir.join("python").join("python.exe");
         let py_exe = if py_bundled.is_file() {
             py_bundled
-        } else {
+        } else if cfg!(windows) {
             std::path::PathBuf::from("python")
+        } else {
+            std::path::PathBuf::from("python3")
         };
 
         // Respect strata_idle_unload_sec == 0 (never idle-unload) instead of overriding to 300.
@@ -1542,7 +1660,7 @@ impl StrataHttpRuntime {
         if let Some(ref mut c) = self.proc {
             matches!(c.try_wait(), Ok(None))
         } else {
-            false
+            probe_strata_http_ready(self.port)
         }
     }
 
@@ -1553,10 +1671,10 @@ impl StrataHttpRuntime {
 
     pub fn shutdown(&mut self) {
         if let Some(mut c) = self.proc.take() {
-            let pid = c.id();
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
+                let pid = c.id();
                 let _ = Command::new("taskkill")
                     .args(["/F", "/T", "/PID", &pid.to_string()])
                     .creation_flags(0x08000000)
@@ -1640,6 +1758,7 @@ mod tests {
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::Auto, Some(&qwen4)), None);
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::None, Some(&qwen4)).as_deref(), Some("none"));
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::Low, Some(&qwen4)).as_deref(), Some("low"));
+        // Qwen4 rejects "medium" and "max"; map gracefully to supported levels
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::Medium, Some(&qwen4)).as_deref(), Some("high"));
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::High, Some(&qwen4)).as_deref(), Some("high"));
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::Max, Some(&qwen4)).as_deref(), Some("xhigh"));
@@ -1652,6 +1771,7 @@ mod tests {
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::High, Some(&no_reasoning)), None);
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::None, Some(&no_reasoning)), None);
 
+        // Unknown/older llama-server without /props caps
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::Auto, None), None);
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::None, None).as_deref(), Some("none"));
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::Max, None).as_deref(), Some("xhigh"));

@@ -779,9 +779,12 @@ fn scan_sim_board_map() -> HashMap<String, Vec<String>> {
         candidate_repos.push(PathBuf::from(&cfg.sim_repo_path));
     }
     if let Some(home) = dirs::home_dir() {
+        candidate_repos.push(home.join("Projects").join("Peripheral Pretender"));
         candidate_repos.push(home.join("Desktop").join("Projects").join("Peripheral Pretender"));
-        candidate_repos.push(home.join("Projects").join("peripheral-pretender"));
     }
+    candidate_repos.push(PathBuf::from("/vault/Projects/Peripheral Pretender"));
+    candidate_repos.push(PathBuf::from(r"C:\Users\Black Mamba\Desktop\Projects\Peripheral Pretender"));
+    candidate_repos.push(PathBuf::from(r"E:\pp-wt\jac-renode"));
 
     let Some(repo) = candidate_repos.into_iter().find(|p| {
         p.join("tools").join("pp_web").join("boards").is_dir() || p.join("boards").is_dir()

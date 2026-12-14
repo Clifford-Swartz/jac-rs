@@ -218,7 +218,8 @@ impl LiveMcpServer {
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let payload = serde_json::to_string(&msg)
             .map_err(|e| RpcError::Protocol(anyhow!("JSON encode failed: {e}")))?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let timeout_secs = if method == "tools/call" { 90 } else { 30 };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
 
         let write_res = tokio::time::timeout_at(deadline, async {
             self.stdin.write_all(format!("{payload}\n").as_bytes()).await?;
@@ -260,7 +261,7 @@ impl LiveMcpServer {
                 }
                 Err(_) => {
                     return Err(RpcError::Dead(anyhow!(
-                        "MCP server {} timed out waiting for {method} (30s){}",
+                        "MCP server {} timed out waiting for {method} ({timeout_secs}s){}",
                         self.name,
                         self.stderr_tail()
                     )));
@@ -315,6 +316,7 @@ impl LiveMcpServer {
 
 pub struct McpManager {
     servers: RwLock<HashMap<String, ServerEntry>>,
+    configs: RwLock<HashMap<String, McpServerConfig>>,
     statuses: Mutex<Vec<McpServerStatus>>,
     reload_lock: Mutex<()>,
 }
@@ -323,6 +325,7 @@ impl McpManager {
     pub fn new() -> Self {
         Self {
             servers: RwLock::new(HashMap::new()),
+            configs: RwLock::new(HashMap::new()),
             statuses: Mutex::new(Vec::new()),
             reload_lock: Mutex::new(()),
         }
@@ -330,6 +333,7 @@ impl McpManager {
 
     pub async fn reload(&self, configs: &HashMap<String, McpServerConfig>) -> Vec<McpServerStatus> {
         let _reload_guard = self.reload_lock.lock().await;
+        *self.configs.write().await = configs.clone();
         let old_servers: Vec<Arc<Mutex<LiveMcpServer>>> = {
             let mut map = self.servers.write().await;
             map.drain().map(|(_, entry)| entry.conn).collect()
@@ -449,10 +453,54 @@ impl McpManager {
             .split_once("__")
             .ok_or_else(|| anyhow!("Invalid MCP tool name: {qualified}"))?;
         let conn = {
-            let map = self.servers.read().await;
-            map.get(srv_name)
-                .map(|e| e.conn.clone())
-                .ok_or_else(|| anyhow!("MCP server '{srv_name}' not connected"))?
+            let existing = {
+                let map = self.servers.read().await;
+                map.get(srv_name).map(|e| e.conn.clone())
+            };
+            if let Some(c) = existing {
+                c
+            } else {
+                let cfg = {
+                    let cfgs = self.configs.read().await;
+                    cfgs.get(srv_name).filter(|c| !c.disabled).cloned()
+                };
+                if let Some(cfg) = cfg {
+                    let srv = LiveMcpServer::start(srv_name.to_string(), &cfg)
+                        .await
+                        .map_err(|e| anyhow!("MCP server '{srv_name}' reconnect failed: {e}"))?;
+                    let tools = srv.tools.clone();
+                    let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+                    let cmd_str = srv.command_str.clone();
+                    let conn = Arc::new(Mutex::new(srv));
+                    self.servers.write().await.insert(
+                        srv_name.to_string(),
+                        ServerEntry {
+                            tools,
+                            conn: conn.clone(),
+                        },
+                    );
+                    {
+                        let mut st = self.statuses.lock().await;
+                        if let Some(item) = st.iter_mut().find(|s| s.name == srv_name) {
+                            item.status = "ready".into();
+                            item.error = None;
+                            item.tools = tool_names;
+                        } else {
+                            st.push(McpServerStatus {
+                                name: srv_name.to_string(),
+                                command: cmd_str,
+                                status: "ready".into(),
+                                error: None,
+                                tools: tool_names,
+                                disabled: false,
+                            });
+                        }
+                    }
+                    conn
+                } else {
+                    return Err(anyhow!("MCP server '{srv_name}' not connected"));
+                }
+            }
         };
         let res = {
             let mut srv = conn.lock().await;

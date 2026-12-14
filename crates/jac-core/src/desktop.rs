@@ -1493,19 +1493,819 @@ pub fn desktop_act(args: &serde_json::Value) -> Result<String> {
     Ok(summary)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+mod linux_wayland {
+    use super::*;
+    use std::os::fd::BorrowedFd;
+    use wayland_client::{
+        protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool},
+        Connection, Dispatch, QueueHandle, WEnum,
+    };
+    use wayland_protocols::ext::{
+        foreign_toplevel_list::v1::client::{
+            ext_foreign_toplevel_handle_v1, ext_foreign_toplevel_list_v1,
+        },
+        image_capture_source::v1::client::{
+            ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
+        },
+        image_copy_capture::v1::client::{
+            ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
+            ext_image_copy_capture_session_v1,
+        },
+    };
+
+    #[derive(Debug, Clone, Default)]
+    pub struct ToplevelEntry {
+        pub app_id: String,
+        pub title: String,
+    }
+
+    #[derive(Default)]
+    struct CapState {
+        shm: Option<wl_shm::WlShm>,
+        outputs: Vec<wl_output::WlOutput>,
+        out_src_mgr: Option<
+            ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+        >,
+        cap_mgr: Option<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1>,
+        toplevel_list: Option<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
+        toplevels: Vec<ToplevelEntry>,
+        buf_w: u32,
+        buf_h: u32,
+        shm_formats: Vec<wl_shm::Format>,
+        constraints_done: bool,
+        frame_ready: bool,
+        frame_failed: bool,
+        y_invert: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for CapState {
+        fn event(
+            st: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_shm" if st.shm.is_none() => {
+                        st.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                    }
+                    "wl_output" => {
+                        st.outputs.push(reg.bind(name, version.min(4), qh, ()));
+                    }
+                    "ext_output_image_capture_source_manager_v1" if st.out_src_mgr.is_none() => {
+                        st.out_src_mgr = Some(reg.bind(name, 1, qh, ()));
+                    }
+                    "ext_image_copy_capture_manager_v1" if st.cap_mgr.is_none() => {
+                        st.cap_mgr = Some(reg.bind(name, 1, qh, ()));
+                    }
+                    "ext_foreign_toplevel_list_v1" if st.toplevel_list.is_none() => {
+                        st.toplevel_list = Some(reg.bind(name, 1, qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_shm::WlShm, ()> for CapState {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_output::WlOutput, ()> for CapState {
+        fn event(
+            _: &mut Self,
+            _: &wl_output::WlOutput,
+            _: wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for CapState {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_buffer::WlBuffer, ()> for CapState {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl
+        Dispatch<
+            ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+            (),
+        > for CapState
+    {
+        fn event(
+            _: &mut Self,
+            _: &ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+            _: ext_output_image_capture_source_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ext_image_capture_source_v1::ExtImageCaptureSourceV1, ()> for CapState {
+        fn event(
+            _: &mut Self,
+            _: &ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+            _: ext_image_capture_source_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, ()> for CapState {
+        fn event(
+            _: &mut Self,
+            _: &ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+            _: ext_image_copy_capture_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for CapState {
+        fn event(
+            st: &mut Self,
+            _: &ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
+            event: ext_foreign_toplevel_list_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let ext_foreign_toplevel_list_v1::Event::Toplevel { .. } = event {
+                st.toplevels.push(ToplevelEntry::default());
+            }
+        }
+
+        wayland_client::event_created_child!(CapState, ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, [
+            ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, usize::MAX),
+        ]);
+    }
+
+    impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, usize> for CapState {
+        fn event(
+            st: &mut Self,
+            _: &ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+            event: ext_foreign_toplevel_handle_v1::Event,
+            _: &usize,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                    if let Some(last) = st.toplevels.iter_mut().rev().find(|t| t.app_id.is_empty()) {
+                        last.app_id = app_id;
+                    }
+                }
+                ext_foreign_toplevel_handle_v1::Event::Title { title } => {
+                    if let Some(last) = st.toplevels.iter_mut().rev().find(|t| t.title.is_empty()) {
+                        last.title = title;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, ()> for CapState {
+        fn event(
+            st: &mut Self,
+            _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+            event: ext_image_copy_capture_session_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                    st.buf_w = width;
+                    st.buf_h = height;
+                }
+                ext_image_copy_capture_session_v1::Event::ShmFormat {
+                    format: WEnum::Value(fmt),
+                } => {
+                    st.shm_formats.push(fmt);
+                }
+                ext_image_copy_capture_session_v1::Event::Done => {
+                    st.constraints_done = true;
+                }
+                ext_image_copy_capture_session_v1::Event::Stopped => {
+                    st.frame_failed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> for CapState {
+        fn event(
+            st: &mut Self,
+            _: &ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+            event: ext_image_copy_capture_frame_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                ext_image_copy_capture_frame_v1::Event::Transform {
+                    transform: WEnum::Value(tr),
+                } => {
+                    st.y_invert = matches!(
+                        tr,
+                        wl_output::Transform::Flipped180
+                            | wl_output::Transform::_180
+                    );
+                }
+                ext_image_copy_capture_frame_v1::Event::Ready => {
+                    st.frame_ready = true;
+                }
+                ext_image_copy_capture_frame_v1::Event::Failed { .. } => {
+                    st.frame_failed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn capture_wayland_output_and_toplevels(
+    ) -> Result<(ImageBuffer<Rgba<u8>, Vec<u8>>, Vec<ToplevelEntry>)> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| anyhow!("Wayland connect_to_env failed: {e}"))?;
+        let mut eq = conn.new_event_queue::<CapState>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut st = CapState::default();
+        eq.roundtrip(&mut st)?;
+        // One extra roundtrip collects foreign toplevel titles/app_ids
+        let _ = eq.roundtrip(&mut st);
+
+        let shm = st
+            .shm
+            .clone()
+            .ok_or_else(|| anyhow!("Compositor missing wl_shm"))?;
+        let output = st
+            .outputs
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow!("No Wayland wl_output found"))?;
+        let out_src_mgr = st
+            .out_src_mgr
+            .clone()
+            .ok_or_else(|| anyhow!("Compositor missing ext_output_image_capture_source_manager_v1"))?;
+        let cap_mgr = st
+            .cap_mgr
+            .clone()
+            .ok_or_else(|| anyhow!("Compositor missing ext_image_copy_capture_manager_v1"))?;
+
+        let src = out_src_mgr.create_source(&output, &qh, ());
+        let session = cap_mgr.create_session(
+            &src,
+            ext_image_copy_capture_manager_v1::Options::PaintCursors,
+            &qh,
+            (),
+        );
+        let t0 = Instant::now();
+        while !st.constraints_done && !st.frame_failed {
+            if t0.elapsed() > Duration::from_secs(2) {
+                return Err(anyhow!("Wayland capture constraints timed out"));
+            }
+            eq.blocking_dispatch(&mut st)?;
+        }
+        if st.buf_w == 0 || st.buf_h == 0 {
+            return Err(anyhow!("Wayland capture reported 0x0 buffer"));
+        }
+
+        let preferred = [
+            wl_shm::Format::Abgr8888,
+            wl_shm::Format::Xbgr8888,
+            wl_shm::Format::Argb8888,
+            wl_shm::Format::Xrgb8888,
+        ];
+        let chosen_fmt = preferred
+            .into_iter()
+            .find(|f| st.shm_formats.contains(f))
+            .or_else(|| st.shm_formats.first().copied())
+            .unwrap_or(wl_shm::Format::Xrgb8888);
+        let is_bgra = matches!(
+            chosen_fmt,
+            wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
+        );
+
+        let w = st.buf_w;
+        let h = st.buf_h;
+        let stride = w * 4;
+        let byte_len = (stride as usize) * (h as usize);
+
+        let cname = std::ffi::CString::new("jac_wl_cap").unwrap();
+        let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(anyhow!("memfd_create failed"));
+        }
+        struct FdGuard(i32, *mut libc::c_void, usize);
+        impl Drop for FdGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.1.is_null() && self.1 != libc::MAP_FAILED {
+                        let _ = libc::munmap(self.1, self.2);
+                    }
+                    let _ = libc::close(self.0);
+                }
+            }
+        }
+        let mut guard = FdGuard(fd, std::ptr::null_mut(), byte_len);
+        if unsafe { libc::ftruncate(fd, byte_len as libc::off_t) } != 0 {
+            return Err(anyhow!("ftruncate on memfd failed"));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return Err(anyhow!("mmap on memfd failed"));
+        }
+        guard.1 = ptr;
+
+        let bfd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let pool = shm.create_pool(bfd, byte_len as i32, &qh, ());
+        let buffer = pool.create_buffer(0, w as i32, h as i32, stride as i32, chosen_fmt, &qh, ());
+        let frame = session.create_frame(&qh, ());
+        frame.attach_buffer(&buffer);
+        frame.damage_buffer(0, 0, w as i32, h as i32);
+        frame.capture();
+        let _ = eq.flush();
+
+        let tf = Instant::now();
+        while !st.frame_ready && !st.frame_failed {
+            if tf.elapsed() > Duration::from_secs(2) {
+                return Err(anyhow!("Wayland frame capture timed out"));
+            }
+            eq.blocking_dispatch(&mut st)?;
+        }
+        frame.destroy();
+        session.destroy();
+        src.destroy();
+        buffer.destroy();
+        pool.destroy();
+        let _ = eq.flush();
+
+        if st.frame_failed || !st.frame_ready {
+            return Err(anyhow!("Wayland compositor failed frame capture"));
+        }
+
+        let raw_slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, byte_len) };
+        let mut rgba = vec![0u8; byte_len];
+        for y in 0..(h as usize) {
+            let src_y = if st.y_invert { (h as usize) - 1 - y } else { y };
+            let src_row = &raw_slice[src_y * (stride as usize)..(src_y + 1) * (stride as usize)];
+            let dst_row = &mut rgba[y * (stride as usize)..(y + 1) * (stride as usize)];
+            if is_bgra {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            } else {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = 255;
+                }
+            }
+        }
+        drop(guard);
+
+        let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(w, h, rgba)
+            .ok_or_else(|| anyhow!("Failed to construct RgbaImage ({w}x{h})"))?;
+        LINUX_LAST_BOUNDS.store(((w as u64) << 32) | (h as u64), std::sync::atomic::Ordering::Relaxed);
+        Ok((img, st.toplevels))
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_LAST_BOUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+pub fn linux_capture_screen_and_windows(
+) -> Result<(ImageBuffer<Rgba<u8>, Vec<u8>>, Vec<(String, String)>)> {
+    if let Ok((img, tops)) = linux_wayland::capture_wayland_output_and_toplevels() {
+        let wins = tops
+            .into_iter()
+            .filter(|t| !t.title.is_empty() || !t.app_id.is_empty())
+            .map(|t| (t.app_id, t.title))
+            .collect();
+        return Ok((img, wins));
+    }
+    // Fallback to X11 `scrot` if running under pure X11 without ext_image_copy_capture_v1
+    let tmp = crate::config::jac_home_dir().join("screenshots/tmp_linux_cap.png");
+    if let Some(p) = tmp.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let st = std::process::Command::new("scrot")
+        .arg("-o")
+        .arg(&tmp)
+        .status()
+        .map_err(|e| anyhow!("Wayland capture unavailable and scrot fallback failed: {e}"))?;
+    if !st.success() {
+        return Err(anyhow!("scrot returned non-zero status"));
+    }
+    let img = image::open(&tmp)?.to_rgba8();
+    let _ = std::fs::remove_file(&tmp);
+    LINUX_LAST_BOUNDS.store(
+        ((img.width() as u64) << 32) | (img.height() as u64),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    Ok((img, Vec::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_query_atspi_elements(window_query: Option<&str>) -> Vec<(String, String, i32, i32, i32, i32)> {
+    let py_script = r#"
+import json, sys
+try:
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+except Exception:
+    print("[]"); sys.exit(0)
+
+wq = (sys.argv[1] if len(sys.argv) > 1 else "").strip().lower()
+KEEP_ROLES = {
+    "push button", "toggle button", "radio button", "check box", "menu item",
+    "page tab", "combo box", "entry", "text", "password text", "link",
+    "slider", "spin button", "tool bar", "frame", "dialog", "window"
+}
+out = []
+desktop = Atspi.get_desktop(0)
+for i in range(min(desktop.get_child_count(), 32)):
+    app = desktop.get_child_at_index(i)
+    if not app: continue
+    aname = (app.get_name() or "").strip()
+    for j in range(min(app.get_child_count(), 16)):
+        win = app.get_child_at_index(j)
+        if not win: continue
+        wtitle = (win.get_name() or aname).strip()
+        if wq and (wq not in wtitle.lower() and wq not in aname.lower()):
+            continue
+        stack = [(win, 0)]
+        visited = 0
+        while stack and len(out) < 90 and visited < 500:
+            node, depth = stack.pop()
+            visited += 1
+            if not node: continue
+            try:
+                role = (node.get_role_name() or "").strip()
+                name = (node.get_name() or "").strip()
+                comp = node.get_component_iface()
+                if comp and (role in KEEP_ROLES or (name and depth <= 2)):
+                    ext = comp.get_extents(Atspi.CoordType.SCREEN)
+                    if ext.width >= 8 and ext.height >= 8 and ext.x >= -50 and ext.y >= -50:
+                        label = name if name else f"{aname}:{role}"
+                        out.append([role, label[:80], int(ext.x), int(ext.y), int(ext.width), int(ext.height)])
+                if depth < 7:
+                    cc = min(node.get_child_count(), 32)
+                    for k in range(cc - 1, -1, -1):
+                        stack.append((node.get_child_at_index(k), depth + 1))
+            except Exception:
+                pass
+print(json.dumps(out))
+"#;
+    let Ok(mut child) = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(py_script)
+        .arg(window_query.unwrap_or(""))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() > Duration::from_millis(1400) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return Vec::new(),
+        }
+    }
+    let mut raw = Vec::new();
+    if let Some(mut s) = child.stdout.take() {
+        use std::io::Read;
+        let _ = s.read_to_end(&mut raw);
+    }
+    let Ok(rows) = serde_json::from_slice::<Vec<(String, String, i32, i32, i32, i32)>>(&raw) else {
+        return Vec::new();
+    };
+    rows
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_capture_screen_for_ocr(
+    out_path: &Path,
+    run_ocr: bool,
+) -> Result<crate::win_native::CaptureResult> {
+    let t0 = Instant::now();
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (img, wins) = linux_capture_screen_and_windows()?;
+    let width = img.width();
+    let height = img.height();
+    img.save(out_path)?;
+
+    let mut ocr_lines = Vec::new();
+    if run_ocr {
+        for (idx, (app_id, title)) in wins.iter().enumerate() {
+            ocr_lines.push(crate::win_native::OcrLine {
+                x: 0,
+                y: (idx as i32) * 24,
+                w: width as i32,
+                h: 24,
+                text: format!("[Window {app_id}] {title}"),
+            });
+        }
+        for (role, name, x, y, w, h) in linux_query_atspi_elements(None) {
+            if !name.is_empty() {
+                ocr_lines.push(crate::win_native::OcrLine {
+                    x,
+                    y,
+                    w,
+                    h,
+                    text: format!("[{role}] {name}"),
+                });
+            }
+        }
+    }
+
+    Ok(crate::win_native::CaptureResult {
+        path: out_path.to_string_lossy().to_string(),
+        width,
+        height,
+        ocr_lines,
+        ocr_ms: t0.elapsed().as_millis(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn desktop_observe(
+    out_png: &Path,
+    window_query: Option<&str>,
+    include_som: bool,
+) -> Result<(String, String)> {
+    let t0 = Instant::now();
+    if let Some(parent) = out_png.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (mut img, wins) = linux_capture_screen_and_windows()?;
+    let sw = img.width();
+    let sh = img.height();
+    let raw_elems = linux_query_atspi_elements(window_query);
+    let mut elems = Vec::with_capacity(raw_elems.len());
+    for (idx, (role, name, x, y, w, h)) in raw_elems.into_iter().enumerate() {
+        elems.push(UiElement {
+            id: idx + 1,
+            role,
+            name,
+            x,
+            y,
+            w,
+            h,
+            cx: x + w / 2,
+            cy: y + h / 2,
+        });
+    }
+    if include_som && !elems.is_empty() {
+        stamp_som_badges(&mut img, &elems, 0, 0);
+    }
+    img.save(out_png)?;
+    *elem_store().lock() = elems.clone();
+
+    let mut report = format!(
+        "Linux Wayland Desktop Observation ({}x{}, {}ms):\nOpen Windows ({}):\n",
+        sw,
+        sh,
+        t0.elapsed().as_millis(),
+        wins.len()
+    );
+    for (app_id, title) in &wins {
+        report.push_str(&format!("  - [{app_id}] {title}\n"));
+    }
+    report.push_str(&format!("\nInteractive AT-SPI Elements ({}):\n", elems.len()));
+    for el in &elems {
+        report.push_str(&format!(
+            "  [{:>2}] {:<14} {:?} @ ({}, {}) [{}x{}]\n",
+            el.id, el.role, el.name, el.cx, el.cy, el.w, el.h
+        ));
+    }
+    let path_str = out_png.to_string_lossy().to_string();
+    Ok((report, path_str))
+}
+
+#[cfg(target_os = "linux")]
+pub fn desktop_crop(out_png: &Path, x: i32, y: i32, w: u32, h: u32) -> Result<(String, String)> {
+    if let Some(parent) = out_png.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (img, _) = linux_capture_screen_and_windows()?;
+    let sw = img.width();
+    let sh = img.height();
+    let cx = x.max(0).min(sw.saturating_sub(1) as i32) as u32;
+    let cy = y.max(0).min(sh.saturating_sub(1) as i32) as u32;
+    let cw = w.max(16).min(sw.saturating_sub(cx));
+    let ch = h.max(16).min(sh.saturating_sub(cy));
+    let sub = image::imageops::crop_imm(&img, cx, cy, cw, ch).to_image();
+    let zoomed = image::imageops::resize(&sub, cw * 2, ch * 2, FilterType::CatmullRom);
+    zoomed.save(out_png)?;
+    let path_str = out_png.to_string_lossy().to_string();
+    Ok((
+        format!(
+            "Cropped region ({cx},{cy} {cw}x{ch}) at 2x zoom ({}x{}) -> {path_str}",
+            cw * 2,
+            ch * 2
+        ),
+        path_str,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub fn desktop_act(args: &serde_json::Value) -> Result<String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Missing `action`"))?;
+    let resolve_xy = || -> Result<(i32, i32, Option<String>)> {
+        if let Some(eid) = args.get("elem_id").and_then(|v| v.as_u64()) {
+            let el = lookup_element(eid as usize)
+                .ok_or_else(|| anyhow!("elem_id [{eid}] not found — call jac__desktop_observe first"))?;
+            Ok((el.cx, el.cy, Some(el.name)))
+        } else {
+            let x = args.get("x").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("Missing `elem_id` or `x`"))? as i32;
+            let y = args.get("y").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("Missing `elem_id` or `y`"))? as i32;
+            Ok((x, y, None))
+        }
+    };
+
+    match action {
+        "launch_app" => {
+            let app = args
+                .get("text")
+                .or_else(|| args.get("window"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing executable/command in `text`"))?;
+            let mut cmd = std::process::Command::new("/bin/bash");
+            cmd.args(["-c", &format!("nohup {app} </dev/null >/tmp/jac_launch_app.log 2>&1 &")]);
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            cmd.env("PYGAME_HIDE_SUPPORT_PROMPT", "1");
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("SDL_VIDEODRIVER").is_none() {
+                cmd.env("SDL_VIDEODRIVER", "wayland");
+            }
+            let _ = cmd.status()?;
+            Ok(format!("Launched `{app}` in background (log: /tmp/jac_launch_app.log)"))
+        }
+        "wait" => {
+            let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(500).min(10_000);
+            std::thread::sleep(Duration::from_millis(ms));
+            Ok(format!("Waited {ms}ms"))
+        }
+        "click" | "double_click" | "right_click" | "move" => {
+            let (x, y, lbl) = resolve_xy()?;
+            let mut c = std::process::Command::new("xdotool");
+            c.args(["mousemove", "--sync", &x.to_string(), &y.to_string()]);
+            match action {
+                "click" => { c.args(["click", "1"]); }
+                "double_click" => { c.args(["click", "--repeat", "2", "--delay", "60", "1"]); }
+                "right_click" => { c.args(["click", "3"]); }
+                _ => {}
+            }
+            let st = c.status().map_err(|e| anyhow!("xdotool failed: {e}"))?;
+            if !st.success() {
+                return Err(anyhow!("xdotool {action} returned non-zero (note: native Wayland windows may require keyboard/CLI under COSMIC)"));
+            }
+            Ok(format!(
+                "Executed {action} at ({x}, {y}){}",
+                lbl.map(|s| format!(" [{s}]")).unwrap_or_default()
+            ))
+        }
+        "type_text" => {
+            let txt = args.get("text").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("Missing `text`"))?;
+            let st = std::process::Command::new("xdotool")
+                .args(["type", "--clearmodifiers", "--delay", "12", txt])
+                .status()
+                .map_err(|e| anyhow!("xdotool type failed: {e}"))?;
+            if !st.success() {
+                return Err(anyhow!("xdotool type returned non-zero"));
+            }
+            Ok(format!("Typed {} chars", txt.chars().count()))
+        }
+        "hotkey" => {
+            let keys: Vec<String> = args
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("Missing `keys` array"))?
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| match s.to_ascii_lowercase().as_str() {
+                    "ctrl" | "control" => "ctrl".to_string(),
+                    "cmd" | "super" | "win" | "meta" => "super".to_string(),
+                    "enter" | "return" => "Return".to_string(),
+                    "esc" | "escape" => "Escape".to_string(),
+                    "space" => "space".to_string(),
+                    "tab" => "Tab".to_string(),
+                    "backspace" => "BackSpace".to_string(),
+                    other => other.to_string(),
+                }))
+                .collect();
+            let chord = keys.join("+");
+            let st = std::process::Command::new("xdotool")
+                .args(["key", "--clearmodifiers", &chord])
+                .status()
+                .map_err(|e| anyhow!("xdotool key failed: {e}"))?;
+            if !st.success() {
+                return Err(anyhow!("xdotool key {chord} returned non-zero"));
+            }
+            Ok(format!("Pressed hotkey {chord}"))
+        }
+        "focus_window" => {
+            let q = args.get("window").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("Missing `window`"))?;
+            let _ = std::process::Command::new("xdotool")
+                .args(["search", "--name", q, "windowactivate"])
+                .status();
+            Ok(format!("Requested window focus for {q:?}"))
+        }
+        other => Err(anyhow!("Unsupported Linux desktop action: {other}")),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn desktop_observe(_out_png: &Path, _window_query: Option<&str>, _include_som: bool) -> Result<(String, String)> {
-    Err(anyhow!("Native desktop_observe is supported on Windows and macOS"))
+    Err(anyhow!("Native desktop_observe is not supported on this OS"))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn desktop_crop(_out_png: &Path, _x: i32, _y: i32, _w: u32, _h: u32) -> Result<(String, String)> {
-    Err(anyhow!("Native desktop_crop is supported on Windows and macOS"))
+    Err(anyhow!("Native desktop_crop is not supported on this OS"))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn desktop_act(_args: &serde_json::Value) -> Result<String> {
-    Err(anyhow!("Native desktop_act is supported on Windows and macOS"))
+    Err(anyhow!("Native desktop_act is not supported on this OS"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1776,12 +2576,51 @@ pub fn capture_screen_jpeg(max_width: u32, quality: u8) -> Result<ScreenFrameJpe
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+pub fn primary_monitor_bounds() -> (i32, i32, u32, u32) {
+    let packed = LINUX_LAST_BOUNDS.load(std::sync::atomic::Ordering::Relaxed);
+    if packed != 0 {
+        let w = (packed >> 32) as u32;
+        let h = (packed & 0xFFFF_FFFF) as u32;
+        if w > 0 && h > 0 {
+            return (0, 0, w, h);
+        }
+    }
+    (0, 0, 3440, 1440)
+}
+
+#[cfg(target_os = "linux")]
+pub fn capture_screen_jpeg(max_width: u32, quality: u8) -> Result<ScreenFrameJpeg> {
+    let (raw, _) = linux_capture_screen_and_windows()?;
+    let sw = raw.width();
+    let sh = raw.height();
+    let cap_w = max_width.clamp(480, 2560);
+    let scaled = if sw > cap_w {
+        let nh = ((sh as f64) * (cap_w as f64 / sw as f64)).round().max(1.0) as u32;
+        image::imageops::resize(&raw, cap_w, nh, FilterType::Triangle)
+    } else {
+        raw
+    };
+    let fw = scaled.width();
+    let fh = scaled.height();
+    let jpeg_b64 = encode_rgba_to_jpeg_b64(&scaled, quality)?;
+    Ok(ScreenFrameJpeg {
+        jpeg_b64,
+        origin_x: 0,
+        origin_y: 0,
+        screen_w: sw,
+        screen_h: sh,
+        frame_w: fw,
+        frame_h: fh,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn primary_monitor_bounds() -> (i32, i32, u32, u32) {
     (0, 0, 1920, 1080)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn capture_screen_jpeg(_max_width: u32, _quality: u8) -> Result<ScreenFrameJpeg> {
-    Err(anyhow!("Screen capture is supported on Windows and macOS"))
+    Err(anyhow!("Screen capture is not supported on this OS"))
 }

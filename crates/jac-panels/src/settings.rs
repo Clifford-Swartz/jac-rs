@@ -904,7 +904,7 @@ impl SettingsPanel {
                                                 &mut self.remote_machine_name,
                                             )
                                             .desired_width(210.0)
-                                            .hint_text("My Workstation"),
+                                            .hint_text("Black Mamba"),
                                         );
                                     });
                                     ui.add_space(8.0);

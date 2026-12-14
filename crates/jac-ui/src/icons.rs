@@ -5,6 +5,7 @@ use std::f32::consts::TAU;
 pub enum Icon {
     Explorer,
     Chat,
+    Browser,
     Projects,
     Workflow,
     Models,
@@ -39,6 +40,8 @@ pub enum Icon {
     FileCode,
     FileJson,
     FileImage,
+    Mic,
+    MicOff,
 }
 
 /// Paint a crisp, anti-aliased Lucide-style minimalist line icon centered at `c` with logical size `s` (e.g. 16.0).
@@ -61,6 +64,26 @@ pub fn paint_icon(painter: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32
             painter.rect_stroke(rect, CornerRadius::same(3), st, StrokeKind::Inside);
             painter.line_segment([p(-0.42, 0.48), p(-0.62, 0.82)], st);
             painter.line_segment([p(-0.62, 0.82), p(-0.08, 0.48)], st);
+        }
+        Icon::Browser => {
+            // Crisp vector globe (outer circle + equator + vertical meridian arcs)
+            painter.circle_stroke(c, r * 0.82, st);
+            painter.line_segment([p(-0.82, 0.0), p(0.82, 0.0)], thin);
+            painter.line_segment([p(0.0, -0.82), p(0.0, 0.82)], thin);
+            let left_arc: Vec<Pos2> = (-4..=4)
+                .map(|i| {
+                    let t = (i as f32) / 4.0 * std::f32::consts::FRAC_PI_2;
+                    p(-0.42 * t.cos(), 0.82 * t.sin())
+                })
+                .collect();
+            let right_arc: Vec<Pos2> = (-4..=4)
+                .map(|i| {
+                    let t = (i as f32) / 4.0 * std::f32::consts::FRAC_PI_2;
+                    p(0.42 * t.cos(), 0.82 * t.sin())
+                })
+                .collect();
+            painter.add(Shape::line(left_arc, thin));
+            painter.add(Shape::line(right_arc, thin));
         }
         Icon::Projects => {
             let gap = s * 0.09;
@@ -339,6 +362,23 @@ pub fn paint_icon(painter: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32
             painter.rect_stroke(b, CornerRadius::same(2), thin, StrokeKind::Inside);
             painter.circle_filled(p(-0.32, -0.20), r * 0.16, color);
             painter.add(Shape::line(vec![p(-0.62, 0.48), p(-0.10, -0.02), p(0.26, 0.30), p(0.62, 0.08)], thin));
+        }
+        Icon::Mic | Icon::MicOff => {
+            // Crisp Lucide-style capsule microphone + U-cradle + stem + base
+            let cap = Rect::from_min_max(p(-0.28, -0.82), p(0.28, 0.10));
+            painter.rect_stroke(cap, CornerRadius::same((s * 0.16) as u8), st, StrokeKind::Inside);
+            let cradle: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let a = (i as f32 / 8.0) * std::f32::consts::PI; // 0..PI (right -> bottom -> left)
+                    p(0.56 * a.cos(), -0.06 + 0.56 * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(cradle, st));
+            painter.line_segment([p(0.0, 0.50), p(0.0, 0.82)], st);
+            painter.line_segment([p(-0.34, 0.82), p(0.34, 0.82)], st);
+            if matches!(icon, Icon::MicOff) {
+                painter.line_segment([p(-0.76, -0.76), p(0.76, 0.76)], Stroke::new(sw * 1.15, color));
+            }
         }
     }
 }

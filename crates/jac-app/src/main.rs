@@ -555,9 +555,10 @@ impl JacApp {
             self.open_pdf(path, None, None, false);
             return;
         }
-        self.open_files
-            .entry(path.clone())
-            .or_insert_with(|| CodeTab::open(path.clone()));
+        let reload = !self.open_files.get(&path).is_some_and(|t| t.dirty);
+        if reload {
+            self.open_files.insert(path.clone(), CodeTab::open(path.clone()));
+        }
         self.open_or_focus_tab(DockTab::File(path));
     }
 
@@ -566,9 +567,10 @@ impl JacApp {
             self.open_pdf(path, None, None, true);
             return;
         }
-        self.open_files
-            .entry(path.clone())
-            .or_insert_with(|| CodeTab::open(path.clone()));
+        let reload = !self.open_files.get(&path).is_some_and(|t| t.dirty);
+        if reload {
+            self.open_files.insert(path.clone(), CodeTab::open(path.clone()));
+        }
         self.open_tab_beside_chat(DockTab::File(path));
     }
 
@@ -1459,6 +1461,9 @@ impl JacApp {
                 }
                 UiEvent::StreamStart => {
                     self.chat.streaming = true;
+                    if self.chat.voice_status.is_active() {
+                        self.chat.voice_turn_start_idx = Some(self.chat.items.len());
+                    }
                     let _ = self.relay.out_tx.send(serde_json::json!({
                         "type": "chat.start",
                         "ts": jac_core::types::now_epoch_ms(),
@@ -1519,6 +1524,13 @@ impl JacApp {
                         "ts": jac_core::types::now_epoch_ms(),
                     }));
                     self.chat.push_tool_result(&id, content, is_error);
+                    if !self.chat.items.is_empty() {
+                        let _ = jac_core::storage::save_conversation(
+                            &self.current_conv_id,
+                            &self.explorer.current_dir.display().to_string(),
+                            &self.chat.items,
+                        );
+                    }
                 }
                 UiEvent::StreamError(err) => {
                     self.chat.streaming = false;
@@ -1528,9 +1540,18 @@ impl JacApp {
                         "ts": jac_core::types::now_epoch_ms(),
                     }));
                     self.chat.push_error(err);
+                    if !self.chat.items.is_empty() {
+                        let _ = jac_core::storage::save_conversation(
+                            &self.current_conv_id,
+                            &self.explorer.current_dir.display().to_string(),
+                            &self.chat.items,
+                        );
+                        self.chat.history_list = jac_core::storage::load_conversation_index();
+                    }
                 }
                 UiEvent::StreamDone => {
                     self.chat.streaming = false;
+                    self.chat.voice_turn_start_idx = None;
                     self.chat.finish_turn();
                     let _ = self.relay.out_tx.send(serde_json::json!({
                         "type": "chat.done",
@@ -1643,6 +1664,63 @@ impl JacApp {
                     self.chat.scroll_to_bottom = true;
                     self.push_relay_snapshot();
                 }
+                UiEvent::VoiceState {
+                    status,
+                    detail,
+                    rms,
+                    step_ms,
+                } => {
+                    self.chat.voice_status = status;
+                    if detail.is_some() || !status.is_active() {
+                        self.chat.voice_detail = detail;
+                    }
+                    self.chat.voice_rms = rms;
+                    if step_ms > 0.0 || !status.is_active() {
+                        self.chat.voice_step_ms = step_ms;
+                    }
+                    if !status.is_active() {
+                        self.chat.voice_turn_start_idx = None;
+                        self.chat.streaming = false;
+                    }
+                }
+                UiEvent::VoiceUserTranscript(text) => {
+                    let _ = self.relay.out_tx.send(serde_json::json!({
+                        "type": "chat.user",
+                        "text": text,
+                        "ts": jac_core::types::now_epoch_ms(),
+                    }));
+                    self.chat.push_voice_user(text);
+                    if !self.chat.items.is_empty() {
+                        let _ = jac_core::storage::save_conversation(
+                            &self.current_conv_id,
+                            &self.explorer.current_dir.display().to_string(),
+                            &self.chat.items,
+                        );
+                        self.chat.history_list = jac_core::storage::load_conversation_index();
+                    }
+                    self.push_relay_snapshot();
+                }
+                UiEvent::VoiceBargeIn => {
+                    if self.chat.streaming {
+                        self.chat.push_text_delta("…");
+                    }
+                    self.chat.streaming = false;
+                    self.chat.voice_turn_start_idx = None;
+                    self.chat.finish_turn();
+                    let _ = self.relay.out_tx.send(serde_json::json!({
+                        "type": "chat.done",
+                        "ts": jac_core::types::now_epoch_ms(),
+                    }));
+                    if !self.chat.items.is_empty() {
+                        let _ = jac_core::storage::save_conversation(
+                            &self.current_conv_id,
+                            &self.explorer.current_dir.display().to_string(),
+                            &self.chat.items,
+                        );
+                        self.chat.history_list = jac_core::storage::load_conversation_index();
+                    }
+                    self.push_relay_snapshot();
+                }
             }
         }
     }
@@ -1679,6 +1757,15 @@ impl JacApp {
             ChatAction::Abort => {
                 let _ = self.engine.cmd_tx.send(UiCommand::AbortStream);
                 self.chat.streaming = false;
+                self.chat.finish_turn();
+                if !self.chat.items.is_empty() {
+                    let _ = jac_core::storage::save_conversation(
+                        &self.current_conv_id,
+                        &self.explorer.current_dir.display().to_string(),
+                        &self.chat.items,
+                    );
+                    self.chat.history_list = jac_core::storage::load_conversation_index();
+                }
                 let _ = self
                     .relay
                     .out_tx
@@ -1690,6 +1777,7 @@ impl JacApp {
                 self.chat.draft.clear();
                 self.chat.attached_images.clear();
                 self.chat.streaming = false;
+                self.chat.composer_focus_req = true;
                 self.current_conv_id = new_conv_id();
                 self.chat.history_list = jac_core::storage::load_conversation_index();
                 let _ = self.engine.cmd_tx.send(UiCommand::NewConversation);
@@ -1701,6 +1789,7 @@ impl JacApp {
             }
             ChatAction::SelectModel(id) => {
                 self.chat.active_model_id = id.clone();
+                self.chat.composer_focus_req = true;
                 let _ = self.engine.cmd_tx.send(UiCommand::SetModel(id));
                 self.push_relay_snapshot();
             }
@@ -1716,6 +1805,7 @@ impl JacApp {
             }
             ChatAction::LoadConversation(id) => {
                 self.current_conv_id = id.clone();
+                self.chat.composer_focus_req = true;
                 let _ = self.engine.cmd_tx.send(UiCommand::LoadConversation(id));
             }
             ChatAction::RenameConversation { id, title } => {
@@ -1733,6 +1823,7 @@ impl JacApp {
                 if self.current_conv_id == id {
                     self.chat.items.clear();
                     self.chat.streaming = false;
+                    self.chat.voice_turn_start_idx = None;
                     self.current_conv_id = new_conv_id();
                     let _ = self.engine.cmd_tx.send(UiCommand::NewConversation);
                     let _ = self
@@ -1741,6 +1832,27 @@ impl JacApp {
                         .send(serde_json::json!({ "type": "chat.cleared" }));
                 }
                 self.push_relay_snapshot();
+            }
+            ChatAction::ToggleVoice => {
+                let open_panels: Vec<PanelId> = self
+                    .dock_state
+                    .iter_all_tabs()
+                    .filter_map(|(_, tab)| match tab {
+                        DockTab::Panel(p) => Some(*p),
+                        DockTab::File(_) | DockTab::Pdf(_) => None,
+                    })
+                    .collect();
+                let _ = self.engine.cmd_tx.send(UiCommand::ToggleVoice {
+                    cwd: self.explorer.current_dir.display().to_string(),
+                    open_panels,
+                });
+            }
+            ChatAction::ToggleVoiceMute => {
+                let next_muted = self.chat.voice_status != jac_core::types::VoiceStatus::Muted;
+                let _ = self.engine.cmd_tx.send(UiCommand::SetVoiceMuted(next_muted));
+            }
+            ChatAction::VoiceBargeIn => {
+                let _ = self.engine.cmd_tx.send(UiCommand::VoiceBargeIn);
             }
         }
     }
@@ -2072,7 +2184,11 @@ impl JacApp {
             self.rail_expanded = false;
         }
         if let Some(pid) = clicked_panel {
-            self.open_or_focus_tab(DockTab::Panel(pid));
+            if pid == PanelId::Browser {
+                self.open_tab_beside_chat(DockTab::Panel(pid));
+            } else {
+                self.open_or_focus_tab(DockTab::Panel(pid));
+            }
             self.rail_expanded = false;
         }
     }
@@ -2159,6 +2275,9 @@ impl JacApp {
 
                 if draw_btn(ui, Icon::Chat, "Chat", active_panel == Some(PanelId::Chat)) {
                     *clicked_panel = Some(PanelId::Chat);
+                }
+                if draw_btn(ui, Icon::Browser, "Browser", active_panel == Some(PanelId::Browser)) {
+                    *clicked_panel = Some(PanelId::Browser);
                 }
                 if draw_btn(ui, Icon::Explorer, "Explorer (Ctrl+B)", self.explorer_open) {
                     *toggle_explorer = true;
@@ -2862,11 +2981,18 @@ fn run_headless_relay() {
                         "isError": is_error,
                     }));
                     chat.push_tool_result(&id, content, is_error);
+                    if !chat.items.is_empty() {
+                        let _ = jac_core::storage::save_conversation(&current_conv_id, &cwd, &chat.items);
+                    }
                 }
                 UiEvent::StreamError(err) => {
                     chat.streaming = false;
                     let _ = relay.out_tx.send(serde_json::json!({ "type": "chat.error", "text": err }));
                     chat.push_error(err);
+                    if !chat.items.is_empty() {
+                        let _ = jac_core::storage::save_conversation(&current_conv_id, &cwd, &chat.items);
+                        chat.history_list = jac_core::storage::load_conversation_index();
+                    }
                     sync_snap(&chat, &current_conv_id, &cwd, &relay, false);
                 }
                 UiEvent::StreamDone => {
@@ -2972,16 +3098,23 @@ fn run_headless_relay() {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WGPU_POWER_PREF").is_none() {
+        // Prefer discrete display GPU (e.g. RX 7900 XTX driving COSMIC Wayland HDMI-A-1) over headless Ryzen iGPU
+        // so Wayland DMA-BUF compositing never fails cross-device texture import.
+        std::env::set_var("WGPU_POWER_PREF", "high");
+    }
     if std::env::args().any(|a| a == "--headless-relay") {
         run_headless_relay();
         return Ok(());
     }
     let cfg = JacConfig::load();
-    let w = cfg.window_bounds.width.clamp(1024.0, 2400.0);
-    let h = cfg.window_bounds.height.clamp(680.0, 1400.0);
+    let w = cfg.window_bounds.width.clamp(1024.0, 3840.0);
+    let h = cfg.window_bounds.height.clamp(680.0, 2160.0);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("JAC (Rust)")
+        .with_app_id("jac-rs")
         .with_decorations(false)
         .with_inner_size([w, h])
         .with_min_inner_size([900.0, 600.0]);

@@ -47,10 +47,30 @@ impl CopperLayer {
 
     pub fn color(self) -> Color32 {
         match self {
-            Self::Front => Color32::from_rgb(228, 76, 76),
-            Self::Back => Color32::from_rgb(76, 138, 245),
-            Self::In1 => Color32::from_rgb(232, 178, 62),
-            Self::In2 => Color32::from_rgb(68, 206, 198),
+            Self::Front => Color32::from_rgb(236, 172, 74),
+            Self::Back => Color32::from_rgb(78, 134, 244),
+            Self::In1 => Color32::from_rgb(56, 202, 194),
+            Self::In2 => Color32::from_rgb(158, 122, 240),
+        }
+    }
+
+    pub fn themed_color(self, theme: u8) -> Color32 {
+        match theme {
+            3 => match self {
+                // KiCad Crimson Pour (@robbederks dark-navy + crimson F.Cu)
+                Self::Front => Color32::from_rgb(224, 68, 72),
+                Self::Back => Color32::from_rgb(76, 152, 246),
+                Self::In1 => Color32::from_rgb(232, 178, 62),
+                Self::In2 => Color32::from_rgb(62, 206, 196),
+            },
+            4 => match self {
+                // Classic Matte Obsidian
+                Self::Front => Color32::from_rgb(235, 87, 87),
+                Self::Back => Color32::from_rgb(86, 156, 246),
+                Self::In1 => Color32::from_rgb(232, 178, 62),
+                Self::In2 => Color32::from_rgb(68, 206, 198),
+            },
+            _ => self.color(),
         }
     }
 
@@ -401,6 +421,8 @@ pub struct PcbPanel {
     show_gnd_pour: bool,
     show_drc: bool,
     show_drawer: bool,
+    high_contrast_layer: bool,
+    mask_theme: u8, // 0 = Matte Black, 1 = Deep Emerald, 2 = Midnight Blue
     drawer_tab: usize, // 0 = Properties, 1 = Net Classes, 2 = DRC, 3 = History
     selected: Option<Selection>,
     dragging_comp: Option<(u32, Vec2)>,
@@ -464,6 +486,8 @@ impl Default for PcbPanel {
             show_gnd_pour: true,
             show_drc: true,
             show_drawer: true,
+            high_contrast_layer: true,
+            mask_theme: 0,
             drawer_tab: 0,
             selected: Some(Selection::Component(1)),
             dragging_comp: None,
@@ -1020,6 +1044,171 @@ impl PcbPanel {
         }
         self.cached_ratsnest = rats;
         self.cached_ratsnest_gnd_pour = self.show_gnd_pour;
+
+        // 4. Deterministic EE / DFM Design-Rule Checks (adapted from 30-rule PCB KB)
+        let is_pwr = |n: &str| {
+            let u = n.trim().to_ascii_uppercase();
+            matches!(u.as_str(), "3V3" | "3.3V" | "5V" | "VBUS" | "VCC" | "VDD" | "VDDA" | "AVDD" | "VIN" | "VBAT" | "VOUT")
+                || u.starts_with("+3") || u.starts_with("+5") || u.starts_with("VDD_") || u.starts_with("VCC_")
+        };
+        let is_gnd = |n: &str| {
+            let u = n.trim().to_ascii_uppercase();
+            matches!(u.as_str(), "GND" | "AGND" | "PGND" | "DGND" | "VSS" | "AVSS")
+        };
+
+        // 4a. Decoupling cap distance to nearest IC power pin on same rail (>5mm WARN)
+        let mut ic_pwr_pads: Vec<(&str, &str, f32, f32)> = Vec::new();
+        let mut has_ic = false;
+        let mut has_cc1 = false;
+        let mut has_cc2 = false;
+        let mut cc1_res = false;
+        let mut cc2_res = false;
+        for comp in &self.board.components {
+            let ru = comp.refdes.to_ascii_uppercase();
+            if ru.starts_with('U') {
+                has_ic = true;
+                for pad in &comp.pads {
+                    if is_pwr(&pad.net) {
+                        let (px, py) = comp.pad_world_pos(pad);
+                        ic_pwr_pads.push((&comp.refdes, &pad.net, px, py));
+                    }
+                }
+            }
+            let comp_has_gnd = comp.pads.iter().any(|p| is_gnd(&p.net));
+            let comp_has_cc1 = comp.pads.iter().any(|p| {
+                let u = p.net.trim().to_ascii_uppercase();
+                u == "CC1" || u == "USB_CC1"
+            });
+            let comp_has_cc2 = comp.pads.iter().any(|p| {
+                let u = p.net.trim().to_ascii_uppercase();
+                u == "CC2" || u == "USB_CC2"
+            });
+            if comp_has_cc1 { has_cc1 = true; }
+            if comp_has_cc2 { has_cc2 = true; }
+            if ru.starts_with('R') && comp_has_gnd {
+                if comp_has_cc1 { cc1_res = true; }
+                if comp_has_cc2 { cc2_res = true; }
+            }
+        }
+        for comp in &self.board.components {
+            if !comp.refdes.to_ascii_uppercase().starts_with('C') {
+                continue;
+            }
+            let has_g = comp.pads.iter().any(|p| is_gnd(&p.net));
+            let pwr_pad = comp.pads.iter().find(|p| is_pwr(&p.net));
+            if has_g {
+                if let Some(pp) = pwr_pad {
+                    let (px, py) = comp.pad_world_pos(pp);
+                    let mut best = f32::MAX;
+                    let mut best_ic = "";
+                    for &(ic_ref, ic_net, ix, iy) in &ic_pwr_pads {
+                        if ic_net.eq_ignore_ascii_case(&pp.net) {
+                            let d = ((px - ix).powi(2) + (py - iy).powi(2)).sqrt();
+                            if d < best {
+                                best = d;
+                                best_ic = ic_ref;
+                            }
+                        }
+                    }
+                    if best < f32::MAX && best > 5.0 {
+                        violations.push(DrcViolation {
+                            x: comp.x,
+                            y: comp.y,
+                            severity: "WARN",
+                            message: format!(
+                                "[power-decoupling] {} ({}) is {:.1}mm from {} power pin (target <=3mm)",
+                                comp.refdes, pp.net, best, best_ic
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4b. Power trace width (<0.35mm WARN) + USB D+/D- length skew (>0.5mm WARN)
+        let mut dp_len = 0.0f32;
+        let mut dm_len = 0.0f32;
+        let mut dp_pos: Option<(f32, f32)> = None;
+        let mut thin_pwr_count = 0usize;
+        for tr in &self.board.tracks {
+            let seg_len = ((tr.x2 - tr.x1).powi(2) + (tr.y2 - tr.y1).powi(2)).sqrt();
+            let nu = tr.net.trim().to_ascii_uppercase();
+            if matches!(nu.as_str(), "D+" | "DP" | "USB_D+" | "USB_DP" | "USBD+") {
+                dp_len += seg_len;
+                dp_pos.get_or_insert(((tr.x1 + tr.x2) * 0.5, (tr.y1 + tr.y2) * 0.5));
+            } else if matches!(nu.as_str(), "D-" | "DM" | "USB_D-" | "USB_DM" | "USBD-") {
+                dm_len += seg_len;
+            }
+            if is_pwr(&tr.net) && tr.width < 0.35 && thin_pwr_count < 4 {
+                thin_pwr_count += 1;
+                violations.push(DrcViolation {
+                    x: (tr.x1 + tr.x2) * 0.5,
+                    y: (tr.y1 + tr.y2) * 0.5,
+                    severity: "WARN",
+                    message: format!(
+                        "[power-trace-width] '{}' track is {:.2}mm (<0.35mm; recommend >=0.50mm)",
+                        tr.net, tr.width
+                    ),
+                });
+            }
+        }
+        if dp_len > 0.0 && dm_len > 0.0 && (dp_len - dm_len).abs() > 0.5 {
+            let (ux, uy) = dp_pos.unwrap_or((self.board.width_mm * 0.5, self.board.height_mm * 0.5));
+            violations.push(DrcViolation {
+                x: ux,
+                y: uy,
+                severity: "WARN",
+                message: format!(
+                    "[usb-diff-length] USB D+/D- skew {:.2}mm (D+={:.1}mm, D-={:.1}mm; target <=0.15mm)",
+                    (dp_len - dm_len).abs(), dp_len, dm_len
+                ),
+            });
+        }
+
+        // 4c. USB-C dual independent 5.1k CC1/CC2 pull-downs
+        if has_cc1 && !cc1_res {
+            violations.push(DrcViolation {
+                x: self.board.width_mm * 0.5,
+                y: self.board.height_mm * 0.5,
+                severity: "ERR",
+                message: "[usb-cc-resistor] USB-C CC1 missing independent 5.1k pull-down to GND".into(),
+            });
+        }
+        if has_cc2 && !cc2_res {
+            violations.push(DrcViolation {
+                x: self.board.width_mm * 0.5,
+                y: self.board.height_mm * 0.5,
+                severity: "ERR",
+                message: "[usb-cc-resistor] USB-C CC2 missing independent 5.1k pull-down to GND".into(),
+            });
+        }
+
+        // 4d. Crystal proximity & GND pour presence
+        for comp in &self.board.components {
+            let ru = comp.refdes.to_ascii_uppercase();
+            if ru.starts_with('Y') || ru.starts_with('X') {
+                let min_ic = self.board.components.iter()
+                    .filter(|u| u.refdes.to_ascii_uppercase().starts_with('U'))
+                    .map(|u| ((comp.x - u.x).powi(2) + (comp.y - u.y).powi(2)).sqrt())
+                    .fold(f32::MAX, f32::min);
+                if min_ic < f32::MAX && min_ic > 14.0 {
+                    violations.push(DrcViolation {
+                        x: comp.x,
+                        y: comp.y,
+                        severity: "WARN",
+                        message: format!("[mcu-crystal] {} is {:.1}mm from MCU (keep XTAL traces <=5-8mm)", comp.refdes, min_ic),
+                    });
+                }
+            }
+        }
+        if has_ic && !self.show_gnd_pour {
+            violations.push(DrcViolation {
+                x: 4.0,
+                y: 4.0,
+                severity: "WARN",
+                message: "[power-ground-plane] GND copper pour is disabled (solid B.Cu GND plane recommended)".into(),
+            });
+        }
 
         self.drc_violations = violations;
     }
@@ -2503,41 +2692,55 @@ impl PcbPanel {
             self.sync_from_server(ui.ctx().clone(), false);
         }
 
-        // Top Toolbar — calm, uncluttered primary actions + grouped right menus
+        // Top Toolbar — crisp, uncluttered Altium/Flux-style bar (zero emoji tofu, never collides in split view)
         egui::Frame::NONE
             .fill(pal.chrome)
-            .inner_margin(Margin::symmetric(10, 6))
+            .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
-                    let tool_btn = |ui: &mut Ui, active: bool, label: &str| {
-                        let btn = egui::Button::new(
-                            RichText::new(label).size(11.5).color(if active { Color32::WHITE } else { pal.fg }),
-                        )
-                        .fill(if active { pal.accent } else { pal.surface })
-                        .corner_radius(CornerRadius::same(5));
-                        ui.add(btn).clicked()
-                    };
+                    // Segmented primary tool group
+                    egui::Frame::NONE
+                        .fill(pal.bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(3, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let tool_btn = |ui: &mut Ui, active: bool, label: &str| {
+                                    let btn = egui::Button::new(
+                                        RichText::new(label)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(if active { Color32::WHITE } else { pal.dim }),
+                                    )
+                                    .fill(if active { pal.accent } else { Color32::TRANSPARENT })
+                                    .frame(active)
+                                    .corner_radius(CornerRadius::same(4));
+                                    ui.add(btn).clicked()
+                                };
+                                if tool_btn(ui, self.tool == PcbTool::Select, "Select") {
+                                    self.tool = PcbTool::Select;
+                                    self.route_start = None;
+                                }
+                                if tool_btn(ui, self.tool == PcbTool::Route, "Route") {
+                                    self.tool = PcbTool::Route;
+                                }
+                                if tool_btn(ui, self.tool == PcbTool::Via, "Via") {
+                                    self.tool = PcbTool::Via;
+                                    self.route_start = None;
+                                }
+                                if tool_btn(ui, self.tool == PcbTool::Annotate, "Pin") {
+                                    self.tool = PcbTool::Annotate;
+                                    self.route_start = None;
+                                    self.view_3d = false;
+                                }
+                            });
+                        });
 
-                    if tool_btn(ui, self.tool == PcbTool::Select, "Select") {
-                        self.tool = PcbTool::Select;
-                        self.route_start = None;
-                    }
-                    if tool_btn(ui, self.tool == PcbTool::Route, "Route") {
-                        self.tool = PcbTool::Route;
-                    }
-                    if tool_btn(ui, self.tool == PcbTool::Via, "Via") {
-                        self.tool = PcbTool::Via;
-                        self.route_start = None;
-                    }
-                    if tool_btn(ui, self.tool == PcbTool::Annotate, "💬 Pin") {
-                        self.tool = PcbTool::Annotate;
-                        self.route_start = None;
-                        self.view_3d = false;
-                    }
-
-                    ui.separator();
+                    ui.add_space(2.0);
 
                     // Active copper layer pill + 2L/4L stackup switcher
                     let layer_col = self.active_layer.color();
@@ -2545,11 +2748,12 @@ impl PcbPanel {
                         .add(
                             egui::Button::new(
                                 RichText::new(format!("● {}", self.active_layer.label()))
-                                    .size(11.5)
+                                    .size(11.0)
                                     .strong()
-                                    .color(Color32::WHITE),
+                                    .color(layer_col),
                             )
-                            .fill(layer_col)
+                            .fill(layer_col.gamma_multiply(0.16))
+                            .stroke(Stroke::new(1.0_f32, layer_col.gamma_multiply(0.55)))
                             .corner_radius(CornerRadius::same(5)),
                         )
                         .on_hover_text("Switch active copper layer (press V while routing)")
@@ -2563,14 +2767,15 @@ impl PcbPanel {
                         .add(
                             egui::Button::new(
                                 RichText::new(if is_4l { "4L" } else { "2L" })
-                                    .size(11.0)
+                                    .size(10.5)
                                     .strong()
                                     .color(if is_4l { pal.accent } else { pal.dim }),
                             )
                             .fill(pal.surface)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
                             .corner_radius(CornerRadius::same(5)),
                         )
-                        .on_hover_text("Toggle 2-Layer (F.Cu/B.Cu) vs 4-Layer (F.Cu / In1.Cu GND / In2.Cu PWR / B.Cu) stackup")
+                        .on_hover_text("Toggle 2-Layer vs 4-Layer stackup")
                         .clicked()
                     {
                         let next_l = if is_4l { 2 } else { 4 };
@@ -2580,12 +2785,13 @@ impl PcbPanel {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new(if self.shove_enabled { "⇄ Shove" } else { "Shove" })
+                                RichText::new("Shove")
                                     .size(11.0)
                                     .strong()
                                     .color(if self.shove_enabled { pal.accent } else { pal.dim }),
                             )
                             .fill(pal.surface)
+                            .stroke(Stroke::new(1.0_f32, if self.shove_enabled { pal.accent } else { pal.border }))
                             .corner_radius(CornerRadius::same(5)),
                         )
                         .on_hover_text("Interactive Push-and-Shove: dragging a part surgically reroutes colliding tracks via Rust jac-router (<40ms)")
@@ -2597,8 +2803,9 @@ impl PcbPanel {
                     if ui
                         .add_enabled(
                             !self.syncing,
-                            egui::Button::new(RichText::new("🔄 KiCad Sync").size(11.0).color(pal.fg))
+                            egui::Button::new(RichText::new("KiCad Sync").size(11.0).color(pal.fg))
                                 .fill(pal.surface)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
                                 .corner_radius(CornerRadius::same(5)),
                         )
                         .on_hover_text("Live two-way KiCad sync (pulls edits saved in KiCad GUI or initializes live board.kicad_pcb)")
@@ -2610,7 +2817,7 @@ impl PcbPanel {
                     if !self.board.diff_pair_reports.is_empty() {
                         for dp in self.board.diff_pair_reports.iter().take(2) {
                             let dp_col = if dp.ok { pal.success } else { pal.amber };
-                            let txt = format!("≈ {} {:.0}Ω Δ{:.2}mm", dp.name, dp.target_ohm, dp.skew_mm);
+                            let txt = format!("{} {:.0}Ω Δ{:.2}mm", dp.name, dp.target_ohm, dp.skew_mm);
                             ui.label(RichText::new(txt).size(10.5).strong().color(dp_col))
                                 .on_hover_text(format!(
                                     "Differential pair {} ({:.0} Ω): P={:.2} mm, N={:.2} mm, skew={:.3} mm",
@@ -2619,13 +2826,14 @@ impl PcbPanel {
                         }
                     }
 
-                    ui.separator();
+                    ui.add_space(2.0);
 
                     if ui
                         .add_enabled(
                             !self.syncing,
-                            egui::Button::new(RichText::new("⚡ Auto-Route").size(11.5).color(pal.fg))
+                            egui::Button::new(RichText::new("Auto-Route").size(11.0).color(pal.fg))
                                 .fill(pal.surface)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
                                 .corner_radius(CornerRadius::same(5)),
                         )
                         .on_hover_text("Compiled Rust N-layer PathFinder + Diff-Pair autorouter via :5051")
@@ -2634,7 +2842,7 @@ impl PcbPanel {
                         self.auto_route_server(ui.ctx().clone());
                     }
 
-                    let drc_label = format!("✓ DRC ({})", self.drc_violations.len());
+                    let drc_label = format!("DRC {}", self.drc_violations.len());
                     let drc_col = if self.drc_violations.iter().any(|v| v.severity == "ERR") {
                         pal.error
                     } else if !self.drc_violations.is_empty() {
@@ -2645,8 +2853,9 @@ impl PcbPanel {
                     if ui
                         .add_enabled(
                             !self.syncing,
-                            egui::Button::new(RichText::new(drc_label).size(11.5).color(drc_col))
-                                .fill(pal.surface)
+                            egui::Button::new(RichText::new(drc_label).size(11.0).strong().color(drc_col))
+                                .fill(drc_col.gamma_multiply(0.12))
+                                .stroke(Stroke::new(1.0_f32, drc_col.gamma_multiply(0.4)))
                                 .corner_radius(CornerRadius::same(5)),
                         )
                         .on_hover_text("Run local KiCad CLI DRC")
@@ -2655,130 +2864,65 @@ impl PcbPanel {
                         self.run_kicad_drc_server(ui.ctx().clone());
                     }
 
-                    ui.separator();
-
-                    // Phase 2: Live Renode Sim-on-PCB toggle pill
-                    let sim_active = self.live_sim_enabled && self.live_sim.connected;
-                    let sim_lbl = if sim_active {
-                        "⚡ Live Sim"
-                    } else if self.live_sim_enabled {
-                        "◌ Live Sim"
-                    } else {
-                        "⚡ Live Sim"
-                    };
-                    let sim_bg = if sim_active {
-                        Color32::from_rgb(16, 84, 58)
-                    } else if self.live_sim_enabled {
-                        Color32::from_rgb(56, 48, 22)
-                    } else {
-                        pal.surface
-                    };
-                    let sim_fg = if sim_active {
-                        Color32::from_rgb(110, 255, 190)
-                    } else if self.live_sim_enabled {
-                        pal.amber
-                    } else {
-                        pal.dim
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(sim_lbl).size(11.5).strong().color(sim_fg))
-                                .fill(sim_bg)
-                                .corner_radius(CornerRadius::same(5)),
-                        )
-                        .on_hover_text(
-                            "Overlay live Renode voltages, active trace glow & SMD LEDs from :8080 directly onto routed KiCad copper",
-                        )
-                        .clicked()
-                    {
-                        self.live_sim_enabled = !self.live_sim_enabled;
-                        if self.live_sim_enabled {
-                            self.poll_live_sim(ui.ctx().clone());
-                        }
-                    }
-
-                    // Phase 3: True Copper-Back-to-Sim verification
-                    let cop_col = match &self.copper_banner {
-                        Some(b) if !b.pass && !b.restored => pal.error,
-                        Some(b) if b.pass => pal.success,
-                        _ => pal.accent,
-                    };
-                    if ui
-                        .add_enabled(
-                            !self.syncing,
-                            egui::Button::new(RichText::new("🔬 Copper → Sim").size(11.5).color(cop_col))
-                                .fill(pal.surface)
-                                .corner_radius(CornerRadius::same(5)),
-                        )
-                        .on_hover_text(
-                            "Extract real 2-layer copper connectivity (opens & shorts) and push faults directly into live Renode :8080",
-                        )
-                        .clicked()
-                    {
-                        self.verify_copper_server(ui.ctx().clone(), true, false);
-                    }
-                    if self.copper_banner.as_ref().is_some_and(|b| b.sim_applied && !b.restored) {
-                        if ui
-                            .add_enabled(
-                                !self.syncing,
-                                egui::Button::new(RichText::new("↺ Restore").size(11.0).color(pal.amber))
-                                    .fill(pal.surface)
-                                    .corner_radius(CornerRadius::same(5)),
-                            )
-                            .on_hover_text("Restore original bench wires & clear copper faults in live Renode")
-                            .clicked()
-                        {
-                            self.verify_copper_server(ui.ctx().clone(), false, true);
-                        }
-                    }
-
-                    ui.separator();
-
-                    // Embedded KiCad 10 Raytraced 3D Board Viewport toggle
                     let v3d_bg = if self.view_3d { pal.violet } else { pal.surface };
-                    let v3d_fg = if self.view_3d { Color32::WHITE } else { pal.violet };
-                    let v3d_lbl = if self.view_3d_loading { "◌ 3D..." } else { "🧊 3D View" };
+                    let v3d_fg = if self.view_3d { Color32::WHITE } else { pal.fg };
+                    let v3d_lbl = if self.view_3d_loading { "3D…" } else { "3D" };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(v3d_lbl).size(11.5).strong().color(v3d_fg))
+                            egui::Button::new(RichText::new(v3d_lbl).size(11.0).strong().color(v3d_fg))
                                 .fill(v3d_bg)
+                                .stroke(Stroke::new(1.0_f32, if self.view_3d { pal.violet } else { pal.border }))
                                 .corner_radius(CornerRadius::same(5)),
                         )
-                        .on_hover_text("Toggle photorealistic KiCad 10 3D STEP board render (Iso / Top / Bottom)")
+                        .on_hover_text("Toggle interactive 3D board viewport / KiCad raytrace")
                         .clicked()
                     {
                         let next = !self.view_3d;
                         self.set_view_3d(ui.ctx().clone(), next, "");
                     }
 
-                    // 1-Click JLCPCB / PCBWay Fab Pack Export (Gerbers + Drill + CPL + BOM ZIP)
-                    if ui
-                        .add_enabled(
-                            !self.syncing,
-                            egui::Button::new(RichText::new("📦 Fab Pack").size(11.5).color(pal.fg))
-                                .fill(pal.surface)
-                                .corner_radius(CornerRadius::same(5)),
-                        )
-                        .on_hover_text("Export complete JLCPCB/PCBWay manufacturing pack (Gerbers, Excellon drill, Pick-and-Place CPL, BOM ZIP) via KiCad 10 CLI")
-                        .clicked()
-                    {
-                        self.export_fab_pack_server(ui.ctx().clone());
-                    }
+                    // Compact Tools menu (Live Sim, Copper->Sim, Fab Pack) so toolbar stays airy even in split pane
+                    let sim_active = self.live_sim_enabled && self.live_sim.connected;
+                    ui.menu_button(
+                        RichText::new(if sim_active { "Tools ●" } else { "Tools ▾" })
+                            .size(11.0)
+                            .color(if sim_active { Color32::from_rgb(110, 255, 190) } else { pal.dim }),
+                        |ui| {
+                            if ui.checkbox(&mut self.live_sim_enabled, "Live Renode Sim Overlay (:8080)").changed() && self.live_sim_enabled {
+                                self.poll_live_sim(ui.ctx().clone());
+                            }
+                            if ui.add_enabled(!self.syncing, egui::Button::new("Verify Copper -> Sim")).clicked() {
+                                self.verify_copper_server(ui.ctx().clone(), true, false);
+                                ui.close_menu();
+                            }
+                            if self.copper_banner.as_ref().is_some_and(|b| b.sim_applied && !b.restored) {
+                                if ui.add_enabled(!self.syncing, egui::Button::new("Restore Bench Wires")).clicked() {
+                                    self.verify_copper_server(ui.ctx().clone(), false, true);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.add_enabled(!self.syncing, egui::Button::new("Export JLCPCB / PCBWay Fab Pack")).clicked() {
+                                self.export_fab_pack_server(ui.ctx().clone());
+                                ui.close_menu();
+                            }
+                        },
+                    );
 
                     // Right-aligned quiet menus
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 5.0;
 
-                        if ui.selectable_label(self.show_drawer, RichText::new("Inspector").size(11.5)).clicked() {
+                        if ui.selectable_label(self.show_drawer, RichText::new("Inspector").size(11.0)).clicked() {
                             self.show_drawer = !self.show_drawer;
                         }
 
                         let sync_lbl = if self.syncing {
-                            RichText::new("◌ Syncing").size(11.0).color(pal.amber)
+                            RichText::new("◌ Sync").size(10.5).color(pal.amber)
                         } else if self.live_watch {
-                            RichText::new("● Live").size(11.0).color(pal.success)
+                            RichText::new("● Live").size(10.5).color(pal.success)
                         } else {
-                            RichText::new("○ Offline").size(11.0).color(pal.dim)
+                            RichText::new("○ Offline").size(10.5).color(pal.dim)
                         };
                         ui.menu_button(sync_lbl, |ui| {
                             if ui.checkbox(&mut self.live_watch, "Auto-sync :5051").changed() {}
@@ -2800,7 +2944,7 @@ impl PcbPanel {
                             }
                         });
 
-                        ui.menu_button(RichText::new("File ▾").size(11.5).color(pal.dim), |ui| {
+                        ui.menu_button(RichText::new("File ▾").size(11.0).color(pal.dim), |ui| {
                             if ui.button("Import KiCad .kicad_pcb...").clicked() {
                                 if let Some(p) = rfd::FileDialog::new()
                                     .add_filter("KiCad PCB", &["kicad_pcb"])
@@ -2881,7 +3025,7 @@ impl PcbPanel {
                             }
                         });
 
-                        ui.menu_button(RichText::new("View ▾").size(11.5).color(pal.dim), |ui| {
+                        ui.menu_button(RichText::new("View ▾").size(11.0).color(pal.dim), |ui| {
                             if ui.button("Fit Board to View").clicked() {
                                 self.first_fit = true;
                                 ui.close_menu();
@@ -2892,6 +3036,14 @@ impl PcbPanel {
                             }
                             ui.checkbox(&mut self.show_ratsnest, "Ratsnest Airwires");
                             ui.checkbox(&mut self.show_drc, "DRC Markers");
+                            ui.checkbox(&mut self.high_contrast_layer, "High-Contrast Active Layer");
+                            ui.separator();
+                            ui.label(RichText::new("Board Theme").size(10.5).color(pal.dim));
+                            ui.selectable_value(&mut self.mask_theme, 0, "Editorial Blueprint");
+                            ui.selectable_value(&mut self.mask_theme, 3, "KiCad Crimson Pour");
+                            ui.selectable_value(&mut self.mask_theme, 1, "Deep Emerald");
+                            ui.selectable_value(&mut self.mask_theme, 2, "Midnight Blue");
+                            ui.selectable_value(&mut self.mask_theme, 4, "Matte Obsidian");
                             ui.separator();
                             ui.label(RichText::new("Grid Snap").size(10.5).color(pal.dim));
                             for g in [0.5_f32, 1.0, 1.27, 2.54] {
@@ -2899,7 +3051,7 @@ impl PcbPanel {
                             }
                         });
 
-                        ui.menu_button(RichText::new("+ Part ▾").size(11.5).color(pal.dim), |ui| {
+                        ui.menu_button(RichText::new("+ Part ▾").size(11.0).color(pal.dim), |ui| {
                             if ui.button("0805 Resistor").clicked() {
                                 self.add_component_template("R");
                                 ui.close_menu();
@@ -3560,12 +3712,64 @@ impl PcbPanel {
     }
 
     fn paint_canvas(&self, p: Painter, rect: Rect, pal: &jac_ui::theme::JacPalette, hover_pos: Option<Pos2>) {
-        let canvas_bg = Color32::from_rgb(12, 15, 19);
+        let canvas_bg = Color32::from_rgb(10, 12, 16);
         p.rect_filled(rect, CornerRadius::ZERO, canvas_bg);
 
-        // Adaptive grid
+        // Determine hovered net & hovered component for live CAD net highlighting
+        let mut hovered_net: Option<String> = None;
+        let mut hovered_comp: Option<u32> = None;
+        let mut cursor_mm: Option<(f32, f32)> = None;
+        if let Some(hp) = hover_pos {
+            if rect.contains(hp) {
+                let (wx, wy) = self.screen_to_world(rect, hp);
+                cursor_mm = Some((wx, wy));
+                'hpad: for c in &self.board.components {
+                    for pad in &c.pads {
+                        let (px, py) = c.pad_world_pos(pad);
+                        let d = ((wx - px).powi(2) + (wy - py).powi(2)).sqrt();
+                        if d <= pad.w.max(pad.h).max(0.75) * 0.72 {
+                            if !pad.net.is_empty() {
+                                hovered_net = Some(pad.net.clone());
+                            }
+                            hovered_comp = Some(c.id);
+                            break 'hpad;
+                        }
+                    }
+                }
+                if hovered_net.is_none() {
+                    if let Some(tid) = self.hit_track(wx, wy) {
+                        if let Some(tr) = self.board.tracks.iter().find(|t| t.id == tid) {
+                            if !tr.net.is_empty() {
+                                hovered_net = Some(tr.net.clone());
+                            }
+                        }
+                    }
+                }
+                if hovered_comp.is_none() {
+                    hovered_comp = self.hit_component(wx, wy);
+                }
+            }
+        }
+        // Also highlight selected track/via net
+        let active_hl_net: Option<&str> = hovered_net.as_deref().or_else(|| match self.selected {
+            Some(Selection::Track(tid)) => self
+                .board
+                .tracks
+                .iter()
+                .find(|t| t.id == tid && !t.net.is_empty())
+                .map(|t| t.net.as_str()),
+            Some(Selection::Via(vid)) => self
+                .board
+                .vias
+                .iter()
+                .find(|v| v.id == vid && !v.net.is_empty())
+                .map(|v| v.net.as_str()),
+            _ => None,
+        });
+
+        // Clean modern EDA dot grid (Altium / Flux.ai style — zero noisy wireframe mesh!)
         let mut step_mm = self.grid_mm;
-        while step_mm * self.zoom < 14.0 {
+        while step_mm * self.zoom < 18.0 {
             step_mm *= 2.0;
         }
         let (x0, y0) = self.screen_to_world(rect, rect.min);
@@ -3575,98 +3779,131 @@ impl PcbPanel {
         let gy_start = (y0 / step_mm).floor() as i32;
         let gy_end = (y1 / step_mm).ceil() as i32;
 
-        let grid_col = Color32::from_rgba_unmultiplied(120, 140, 170, 26);
-        let major_col = Color32::from_rgba_unmultiplied(120, 140, 170, 52);
-        for gx in gx_start..=gx_end {
-            let sx = self.world_to_screen(rect, gx as f32 * step_mm, 0.0).x;
-            p.vline(sx, rect.y_range(), Stroke::new(1.0, if gx % 5 == 0 { major_col } else { grid_col }));
-        }
-        for gy in gy_start..=gy_end {
-            let sy = self.world_to_screen(rect, 0.0, gy as f32 * step_mm).y;
-            p.hline(rect.x_range(), sy, Stroke::new(1.0, if gy % 5 == 0 { major_col } else { grid_col }));
+        let dot_minor = Color32::from_rgba_unmultiplied(130, 150, 180, 42);
+        let dot_major = Color32::from_rgba_unmultiplied(165, 190, 225, 92);
+        if (gx_end - gx_start).abs() <= 140 && (gy_end - gy_start).abs() <= 100 {
+            for gx in gx_start..=gx_end {
+                let sx = self.world_to_screen(rect, gx as f32 * step_mm, 0.0).x;
+                let mx = gx % 5 == 0;
+                for gy in gy_start..=gy_end {
+                    let sy = self.world_to_screen(rect, 0.0, gy as f32 * step_mm).y;
+                    let major = mx && (gy % 5 == 0);
+                    p.circle_filled(Pos2::new(sx, sy), if major { 1.35 } else { 0.85 }, if major { dot_major } else { dot_minor });
+                }
+            }
         }
 
-        // Board substrate & Edge.Cuts outline (physical R2.5 mm rounded corners matching KiCad export)
+        // Subtle origin crosshair at (0, 0)
+        let orig = self.world_to_screen(rect, 0.0, 0.0);
+        if rect.contains(orig) {
+            let oc = Color32::from_rgba_unmultiplied(110, 195, 255, 95);
+            p.line_segment([orig - Vec2::new(10.0, 0.0), orig + Vec2::new(10.0, 0.0)], Stroke::new(1.0_f32, oc));
+            p.line_segment([orig - Vec2::new(0.0, 10.0), orig + Vec2::new(0.0, 10.0)], Stroke::new(1.0_f32, oc));
+        }
+
+        // Board substrate with realistic multi-layer drop shadow, R2.5mm KiCad rounded corners & selectable matte soldermask
         let bmin = self.world_to_screen(rect, 0.0, 0.0);
         let bmax = self.world_to_screen(rect, self.board.width_mm, self.board.height_mm);
         let brect = Rect::from_min_max(bmin, bmax);
-        let board_cr = ((2.5 * self.zoom).clamp(4.0, 28.0)) as u8;
-        let substrate = Color32::from_rgb(16, 36, 26);
-        p.rect_filled(brect, CornerRadius::same(board_cr), substrate);
+        let board_cr = ((2.5 * self.zoom).clamp(5.0, 24.0)) as u8;
 
-        // Native filled copper pour zones (B.Cu / In1.Cu / In2.Cu / F.Cu SW & split planes!)
+        for (expand, off_y, alpha) in [(16.0_f32, 10.0_f32, 24u8), (9.0, 6.0, 42), (4.0, 3.0, 64)] {
+            p.rect_filled(
+                brect.expand(expand).translate(Vec2::new(0.0, off_y)),
+                CornerRadius::same(board_cr.saturating_add(3)),
+                Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
+            );
+        }
+
+        let (substrate, pour_fill, pour_edge, edge_col) = match self.mask_theme {
+            1 => (
+                Color32::from_rgb(12, 36, 26),                              // Deep Emerald
+                Color32::from_rgba_unmultiplied(36, 118, 84, 72),
+                Color32::from_rgba_unmultiplied(84, 198, 146, 128),
+                Color32::from_rgb(208, 182, 102),
+            ),
+            2 => (
+                Color32::from_rgb(13, 24, 48),                              // Midnight Blue
+                Color32::from_rgba_unmultiplied(48, 106, 196, 68),
+                Color32::from_rgba_unmultiplied(108, 170, 250, 124),
+                Color32::from_rgb(204, 184, 116),
+            ),
+            3 => (
+                Color32::from_rgb(13, 19, 31),                              // KiCad Crimson Pour (@robbederks)
+                Color32::from_rgba_unmultiplied(178, 42, 48, 86),
+                Color32::from_rgba_unmultiplied(230, 82, 88, 155),
+                Color32::from_rgb(192, 174, 108),
+            ),
+            4 => (
+                Color32::from_rgb(19, 22, 27),                              // Matte Obsidian
+                Color32::from_rgba_unmultiplied(64, 96, 148, 48),
+                Color32::from_rgba_unmultiplied(96, 150, 224, 98),
+                Color32::from_rgb(198, 172, 92),
+            ),
+            _ => (
+                Color32::from_rgb(12, 20, 34),                              // Editorial Blueprint (@0x50484244 PHBD)
+                Color32::from_rgba_unmultiplied(34, 74, 112, 58),
+                Color32::from_rgba_unmultiplied(78, 152, 208, 118),
+                Color32::from_rgb(214, 178, 96),
+            ),
+        };
+        let pour_spoke_col = Color32::from_rgba_unmultiplied(
+            pour_edge.r(),
+            pour_edge.g(),
+            pour_edge.b(),
+            175,
+        );
+        let drill_bore_col = if self.mask_theme == 3 {
+            Color32::from_rgb(38, 196, 214)
+        } else {
+            Color32::from_rgb(9, 13, 22)
+        };
+        let clr_px = (0.24 * self.zoom).clamp(2.2, 5.5);
+        p.rect_filled(brect, CornerRadius::same(board_cr), substrate);
+        // Subtle top-left specular bevel on board laminate
+        p.rect_stroke(
+            brect.shrink(1.0),
+            CornerRadius::same(board_cr.saturating_sub(1)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+            StrokeKind::Inside,
+        );
+
+        // Native filled copper pour zones (B.Cu / In1.Cu / In2.Cu / F.Cu SW & split planes) + RF antenna keepouts
         if self.show_gnd_pour {
-            let pour_rect = brect.shrink((0.8 * self.zoom).min(10.0));
+            let pour_rect = brect.shrink((0.9 * self.zoom).min(11.0));
             if !self.board.zones.is_empty() {
-                for z in &self.board.zones {
-                    if z.poly.len() < 3 {
-                        continue;
-                    }
+                // Draw at most one rich pour backdrop so dual F.Cu+B.Cu pours stay crisp with clean moats
+                let z = self
+                    .board
+                    .zones
+                    .iter()
+                    .find(|z| z.layer == self.active_layer)
+                    .unwrap_or(&self.board.zones[0]);
+                if z.poly.len() >= 3 {
                     let pts: Vec<Pos2> = z.poly.iter().map(|pt| self.world_to_screen(rect, pt[0], pt[1])).collect();
-                    let base = z.layer.color();
-                    let alpha = match z.layer {
-                        CopperLayer::Front => 72,
-                        CopperLayer::Back => 46,
-                        CopperLayer::In1 => 34,
-                        CopperLayer::In2 => 30,
-                    };
-                    let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
-                    let stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 145));
-                    p.add(egui::Shape::convex_polygon(pts, fill, stroke));
+                    p.add(egui::Shape::convex_polygon(pts, pour_fill, Stroke::new(1.0_f32, pour_edge)));
+                } else {
+                    p.rect_filled(pour_rect, CornerRadius::same(4), pour_fill);
+                    p.rect_stroke(pour_rect, CornerRadius::same(4), Stroke::new(0.9_f32, pour_edge), StrokeKind::Inside);
                 }
             } else {
-                p.rect_filled(
-                    pour_rect,
-                    CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(45, 96, 175, 42),
-                );
-                // Subtle diagonal copper hatch
-                let hatch_step = 14.0_f32;
-                let mut x = pour_rect.min.x - pour_rect.height();
-                let hcol = Color32::from_rgba_unmultiplied(76, 138, 245, 22);
-                while x < pour_rect.max.x {
-                    let a = Pos2::new(x, pour_rect.max.y);
-                    let b = Pos2::new(x + pour_rect.height(), pour_rect.min.y);
-                    if let Some((ca, cb)) = clip_line_to_rect(a, b, pour_rect) {
-                        p.line_segment([ca, cb], Stroke::new(1.0_f32, hcol));
-                    }
-                    x += hatch_step;
-                }
-                p.rect_stroke(
-                    pour_rect,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(76, 138, 245, 110)),
-                    StrokeKind::Inside,
-                );
+                p.rect_filled(pour_rect, CornerRadius::same(4), pour_fill);
+                p.rect_stroke(pour_rect, CornerRadius::same(4), Stroke::new(0.9_f32, pour_edge), StrokeKind::Inside);
             }
-            // Carve out footprint copper-pour keepout zones (e.g. ESP32 PCB antenna keepout)
             for ko in &self.board.keepouts {
                 let kmin = self.world_to_screen(rect, ko.x1, ko.y1);
                 let kmax = self.world_to_screen(rect, ko.x2, ko.y2);
                 let krect = Rect::from_min_max(kmin, kmax).intersect(pour_rect);
                 if krect.width() > 2.0 && krect.height() > 2.0 {
-                    // Bare FR-4 fiberglass (zero B.Cu copper pour inside keepout!)
                     p.rect_filled(krect, CornerRadius::same(2), substrate);
-                    // Subtle warm amber keepout cross-hatch & boundary
-                    let kstep = 12.0_f32;
-                    let mut kx = krect.min.x - krect.height();
-                    let khcol = Color32::from_rgba_unmultiplied(235, 145, 70, 26);
-                    while kx < krect.max.x {
-                        let a = Pos2::new(kx, krect.min.y);
-                        let b = Pos2::new(kx + krect.height(), krect.max.y);
-                        if let Some((ca, cb)) = clip_line_to_rect(a, b, krect) {
-                            p.line_segment([ca, cb], Stroke::new(1.0, khcol));
-                        }
-                        kx += kstep;
-                    }
                     p.rect_stroke(
                         krect,
                         CornerRadius::same(2),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 145, 70, 145)),
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(235, 145, 70, 145)),
                         StrokeKind::Inside,
                     );
                     if krect.width() > 75.0 && krect.height() > 16.0 {
-                        let lbl = if ko.label.is_empty() { "RF KEEPOUT (NO COPPER)" } else { &ko.label };
+                        let lbl = if ko.label.is_empty() { "RF KEEPOUT" } else { &ko.label };
                         p.text(
                             Pos2::new(krect.min.x + 6.0, krect.min.y + 4.0),
                             Align2::LEFT_TOP,
@@ -3679,17 +3916,67 @@ impl PcbPanel {
             }
         }
 
-        // Board Edge.Cuts gold outline (matches R2.5 mm rounded KiCad outline)
-        p.rect_stroke(
-            brect,
-            CornerRadius::same(board_cr),
-            Stroke::new(1.8_f32, Color32::from_rgb(232, 200, 74)),
-            StrokeKind::Outside,
-        );
+        // Crisp FR4 Edge.Cuts gold-bevel outline + subtle board dimension callouts
+        p.rect_stroke(brect, CornerRadius::same(board_cr), Stroke::new(1.5_f32, edge_col), StrokeKind::Outside);
+        if brect.width() > 140.0 {
+            let dim_col = Color32::from_rgba_unmultiplied(150, 165, 186, 150);
+            p.text(
+                Pos2::new(brect.center().x, brect.min.y - 11.0),
+                Align2::CENTER_CENTER,
+                format!("{:.1} mm", self.board.width_mm),
+                FontId::monospace(9.5),
+                dim_col,
+            );
+            p.text(
+                Pos2::new(brect.max.x + 26.0, brect.center().y),
+                Align2::CENTER_CENTER,
+                format!("{:.1} mm", self.board.height_mm),
+                FontId::monospace(9.5),
+                dim_col,
+            );
+        }
 
-        // Render B.Cu -> In2.Cu -> In1.Cu -> F.Cu tracks (full 4-layer stackup + Live Renode voltage overlay!)
+        // Render all 4 stackup layers with inactive layers first (dimmed in High-Contrast mode) and active layer on top!
         let live_on = self.live_sim_enabled && self.live_sim.connected;
-        for layer in [CopperLayer::Back, CopperLayer::In2, CopperLayer::In1, CopperLayer::Front] {
+        let mut layer_order: Vec<CopperLayer> = [CopperLayer::Back, CopperLayer::In2, CopperLayer::In1, CopperLayer::Front]
+            .into_iter()
+            .filter(|&l| l != self.active_layer)
+            .collect();
+        layer_order.push(self.active_layer);
+        // Carve crisp dark copper-pour clearance moats around all non-GND tracks BEFORE drawing copper traces!
+        if self.show_gnd_pour {
+            for tr in &self.board.tracks {
+                if tr.net.eq_ignore_ascii_case("GND") {
+                    continue;
+                }
+                if tr.layer != self.active_layer && self.mask_theme == 3 {
+                    continue;
+                }
+                let a = self.world_to_screen(rect, tr.x1, tr.y1);
+                let b = self.world_to_screen(rect, tr.x2, tr.y2);
+                let w = (tr.width * self.zoom).max(2.0) + clr_px * 2.0;
+                p.line_segment([a, b], Stroke::new(w, substrate));
+                p.circle_filled(a, w * 0.5, substrate);
+                p.circle_filled(b, w * 0.5, substrate);
+            }
+        }
+
+        // Precompute via positions for smooth copper teardrops where tracks join vias
+        let via_screen_pts: Vec<(Pos2, f32, CopperLayer)> = self
+            .board
+            .vias
+            .iter()
+            .map(|v| {
+                (
+                    self.world_to_screen(rect, v.x, v.y),
+                    (v.outer_dia * 0.5 * self.zoom).max(3.6),
+                    self.active_layer,
+                )
+            })
+            .collect();
+
+        for layer in layer_order {
+            let is_active_layer = layer == self.active_layer;
             for tr in &self.board.tracks {
                 if tr.layer != layer {
                     continue;
@@ -3698,15 +3985,30 @@ impl PcbPanel {
                 let b = self.world_to_screen(rect, tr.x2, tr.y2);
                 let w = (tr.width * self.zoom).max(2.0);
                 let is_sel = self.selected == Some(Selection::Track(tr.id));
+                let is_net_hl = active_hl_net.is_some_and(|n| !tr.net.is_empty() && n == tr.net);
                 let live_v = if live_on { self.pcb_net_live_volts(&tr.net) } else { None };
-                let col = if is_sel {
+                let mut col = if is_sel {
                     Color32::from_rgb(255, 224, 102)
                 } else if let Some(v) = live_v {
                     live_voltage_color(v, &tr.net, tr.layer)
                 } else {
-                    tr.layer.color()
+                    tr.layer.themed_color(self.mask_theme)
                 };
-                if let Some(v) = live_v {
+                if self.high_contrast_layer && !is_active_layer && !is_sel && !is_net_hl {
+                    col = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 125);
+                }
+                if is_active_layer && !self.show_gnd_pour {
+                    p.line_segment(
+                        [a, b],
+                        Stroke::new(w + 2.4, Color32::from_rgba_unmultiplied(substrate.r(), substrate.g(), substrate.b(), 175)),
+                    );
+                }
+                if is_net_hl && !is_sel {
+                    let glow = Color32::from_rgba_unmultiplied(255, 214, 102, 85);
+                    p.line_segment([a, b], Stroke::new(w + 5.0, glow));
+                    p.circle_filled(a, (w + 5.0) * 0.5, glow);
+                    p.circle_filled(b, (w + 5.0) * 0.5, glow);
+                } else if let Some(v) = live_v {
                     if v >= 0.35 && !is_sel {
                         let glow_col = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 62);
                         p.line_segment([a, b], Stroke::new(w + 4.5, glow_col));
@@ -3715,117 +4017,279 @@ impl PcbPanel {
                 p.line_segment([a, b], Stroke::new(w, col));
                 p.circle_filled(a, w * 0.5, col);
                 p.circle_filled(b, w * 0.5, col);
+                // Smooth tapered teardrop fillets where tracks enter vias!
+                let seg_vec = b - a;
+                let seg_len = seg_vec.length();
+                if seg_len > 5.0 {
+                    let dir = seg_vec / seg_len;
+                    let nrm = Vec2::new(-dir.y, dir.x);
+                    for &(vp, vr, _) in &via_screen_pts {
+                        if vp.distance(a) < 1.8 && vr > w * 0.55 {
+                            let neck = a + dir * (vr * 1.55).min(seg_len * 0.45);
+                            p.add(egui::Shape::convex_polygon(
+                                vec![a + nrm * (vr * 0.88), neck, a - nrm * (vr * 0.88)],
+                                col,
+                                Stroke::NONE,
+                            ));
+                        } else if vp.distance(b) < 1.8 && vr > w * 0.55 {
+                            let neck = b - dir * (vr * 1.55).min(seg_len * 0.45);
+                            p.add(egui::Shape::convex_polygon(
+                                vec![b + nrm * (vr * 0.88), b - nrm * (vr * 0.88), neck],
+                                col,
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
+                }
+                // Subtle center copper specular highlight on zoomed traces
+                if w >= 4.0 && (is_active_layer || is_net_hl || is_sel) {
+                    p.line_segment([a, b], Stroke::new((w * 0.24).max(1.0), Color32::from_rgba_unmultiplied(255, 255, 255, 42)));
+                }
             }
         }
 
-        // Vias
+        // Vias (hollowed dark/cyan microvia bore + ENIG annular ring + real copper-pour clearance moat)
         for via in &self.board.vias {
             let pos = self.world_to_screen(rect, via.x, via.y);
-            let outer = (via.outer_dia * 0.5 * self.zoom).max(3.5);
+            let outer = (via.outer_dia * 0.5 * self.zoom).max(3.6);
             let inner = (via.drill_dia * 0.5 * self.zoom).max(1.8);
             let is_sel = self.selected == Some(Selection::Via(via.id));
-            if self.show_gnd_pour && via.net != "GND" {
-                p.circle_filled(pos, outer + 2.5, substrate);
+            let is_net_hl = active_hl_net.is_some_and(|n| !via.net.is_empty() && n == via.net);
+            if self.show_gnd_pour && !via.net.eq_ignore_ascii_case("GND") {
+                p.circle_filled(pos, outer + clr_px, substrate);
             }
-            p.circle_filled(pos, outer, if is_sel { Color32::WHITE } else { Color32::from_rgb(218, 186, 102) });
-            p.circle_filled(pos, inner, canvas_bg);
+            if is_net_hl {
+                p.circle_filled(pos, outer + 3.5, Color32::from_rgba_unmultiplied(255, 214, 102, 95));
+            }
+            let ring_col = if is_sel { Color32::WHITE } else { Color32::from_rgb(224, 188, 104) };
+            p.circle_filled(pos, outer, ring_col);
+            p.circle_stroke(pos, outer, Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 240, 190, 105)));
+            p.circle_filled(pos, inner, drill_bore_col);
         }
 
-        // Components: silkscreen courtyard + body + pads + labels
+        // Components: realistic footprint-aware silhouettes + ENIG beveled pads + calm silkscreen!
         for comp in &self.board.components {
             let is_sel = self.selected == Some(Selection::Component(comp.id));
+            let is_hov = hovered_comp == Some(comp.id);
             let center = self.world_to_screen(rect, comp.x, comp.y);
             let (bw, bh) = comp.world_body_size();
-            let body_rect = Rect::from_center_size(center, Vec2::new(bw * self.zoom, bh * self.zoom));
+            let body_rect = Rect::from_center_size(center, Vec2::new((bw * self.zoom).max(8.0), (bh * self.zoom).max(6.0)));
 
-            // Courtyard
-            let cy_rect = body_rect.expand(4.0);
-            p.rect_stroke(
-                cy_rect,
-                CornerRadius::same(2),
-                Stroke::new(
-                    if is_sel { 1.6 } else { 1.0 },
-                    if is_sel { pal.amber } else { Color32::from_rgba_unmultiplied(180, 195, 210, 75) },
-                ),
-                StrokeKind::Outside,
-            );
-
-            // Component silkscreen body (distinguishes F.Cu white vs B.Cu back-side cyan-blue!)
-            let is_back_comp = comp.layer == CopperLayer::Back;
-            let body_fill = if is_back_comp {
-                Color32::from_rgba_unmultiplied(18, 32, 52, 185)
-            } else {
-                Color32::from_rgba_unmultiplied(24, 28, 36, 210)
-            };
-            let silk_col = if is_back_comp {
-                Color32::from_rgb(122, 186, 255)
-            } else {
-                Color32::from_rgb(228, 232, 238)
-            };
-            p.rect_filled(body_rect, CornerRadius::same(2), body_fill);
-            p.rect_stroke(
-                body_rect,
-                CornerRadius::same(2),
-                Stroke::new(1.3_f32, silk_col),
-                StrokeKind::Inside,
-            );
-
-            // Pin 1 marker dot
-            if let Some(p1) = comp.pads.first() {
-                let (px, py) = comp.pad_world_pos(p1);
-                let p1s = self.world_to_screen(rect, px, py);
-                let dir = (center - p1s).normalized();
-                p.circle_filled(p1s + dir * (self.zoom * 0.9).min(9.0), 2.2, Color32::from_rgb(245, 210, 90));
+            // Courtyard ONLY visible when selected or hovered (eliminates canvas wireframe clutter)
+            if is_sel || is_hov {
+                let cy_rect = body_rect.expand(4.5);
+                p.rect_stroke(
+                    cy_rect,
+                    CornerRadius::same(3),
+                    Stroke::new(
+                        if is_sel { 1.5_f32 } else { 1.0_f32 },
+                        if is_sel { pal.amber } else { Color32::from_rgba_unmultiplied(180, 210, 245, 110) },
+                    ),
+                    StrokeKind::Outside,
+                );
             }
 
-            // Pads
+            // Classify footprint family from refdes / footprint / value for realistic 2D EDA package rendering
+            let ref_u = comp.refdes.to_ascii_uppercase();
+            let fp_u = comp.footprint.to_ascii_uppercase();
+            let val_u = comp.value.to_ascii_uppercase();
+            let is_mhole = fp_u.contains("MOUNTINGHOLE") || (ref_u.starts_with('H') && !fp_u.contains("HDR") && !fp_u.contains("PINHEADER"));
+            let is_buzzer = ref_u.starts_with("BZ") || fp_u.contains("BUZZER") || val_u.contains("BUZZER") || val_u.contains("PIEZO");
+            let is_ic = !is_buzzer && !is_mhole && (ref_u.starts_with('U') || fp_u.contains("QFP") || fp_u.contains("QFN") || fp_u.contains("SOIC") || fp_u.contains("SOT") || comp.pads.len() >= 6);
+            let is_usb = fp_u.contains("USB") || val_u.contains("USB");
+            let is_res = ref_u.starts_with('R') && !is_ic;
+            let is_cap = ref_u.starts_with('C') && !is_ic;
+            let is_sw = ref_u.starts_with("SW") || fp_u.contains("SW") || val_u.contains("BTN") || val_u.contains("TACT");
+            let is_hdr = !is_mhole && ((ref_u.starts_with('J') || fp_u.contains("HDR") || fp_u.contains("PINHEADER")) && !is_usb);
+
+            // Corner ENIG Mounting Ring (`H1..H4`, PHBD / commercial dev-board look!)
+            if is_mhole {
+                let drill_mm = comp.pads.first().map(|pd| pd.drill.max(2.2)).unwrap_or(2.2);
+                let r_in = (drill_mm * 0.5 * self.zoom).max(4.0);
+                let r_out = r_in * 1.65;
+                if self.show_gnd_pour {
+                    p.circle_filled(center, r_out + clr_px, substrate);
+                }
+                p.circle_filled(center, r_out, Color32::from_rgb(218, 182, 96));
+                p.circle_stroke(center, r_out, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 244, 198, 125)));
+                p.circle_filled(center, r_in, drill_bore_col);
+                continue;
+            }
+
+            // Pads first for SMD ICs/passives so package body sits naturally over inner pad edge
             for pad in &comp.pads {
                 let (px, py) = comp.pad_world_pos(pad);
                 let (pw, ph) = comp.pad_world_size(pad);
                 let ps = self.world_to_screen(rect, px, py);
                 let pad_rect = Rect::from_center_size(ps, Vec2::new((pw * self.zoom).max(4.0), (ph * self.zoom).max(4.0)));
                 let pad_live_v = if live_on { self.pcb_net_live_volts(&pad.net) } else { None };
+                let pad_hl = active_hl_net.is_some_and(|n| !pad.net.is_empty() && n == pad.net);
+                let is_gnd_pad = pad.net.eq_ignore_ascii_case("GND");
+
+                if pad_hl {
+                    p.rect_filled(pad_rect.expand(2.5), CornerRadius::same(3), Color32::from_rgba_unmultiplied(255, 214, 102, 105));
+                }
+
                 match pad.kind {
                     PadKind::Smd => {
+                        // Real copper-pour clearance moat + 4-spoke '+' thermal reliefs on GND SMD pads!
+                        if self.show_gnd_pour && comp.layer == self.active_layer {
+                            let moat = pad_rect.expand(clr_px);
+                            p.rect_filled(moat, CornerRadius::same(3), substrate);
+                            if is_gnd_pad {
+                                let spoke_w = (0.24 * self.zoom).clamp(1.6, 3.4);
+                                p.line_segment(
+                                    [Pos2::new(moat.min.x - 1.0, ps.y), Pos2::new(moat.max.x + 1.0, ps.y)],
+                                    Stroke::new(spoke_w, pour_spoke_col),
+                                );
+                                p.line_segment(
+                                    [Pos2::new(ps.x, moat.min.y - 1.0), Pos2::new(ps.x, moat.max.y + 1.0)],
+                                    Stroke::new(spoke_w, pour_spoke_col),
+                                );
+                            }
+                        }
                         let pad_col = if let Some(v) = pad_live_v {
                             if v >= 0.35 {
                                 live_voltage_color(v, &pad.net, comp.layer)
                             } else {
-                                Color32::from_rgb(138, 152, 170)
+                                Color32::from_rgb(132, 146, 164)
                             }
+                        } else if self.mask_theme == 3 && comp.layer == CopperLayer::Front {
+                            Color32::from_rgb(224, 68, 72)
                         } else if comp.layer == CopperLayer::Front {
-                            Color32::from_rgb(226, 174, 72)
+                            Color32::from_rgb(218, 174, 78) // Warm ENIG gold
                         } else {
-                            Color32::from_rgb(100, 165, 250)
+                            Color32::from_rgb(98, 162, 248)
                         };
                         p.rect_filled(pad_rect, CornerRadius::same(2), pad_col);
+                        // Metallic ENIG bevel sheen
+                        p.rect_stroke(
+                            pad_rect.shrink(0.5),
+                            CornerRadius::same(2),
+                            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 244, 200, 95)),
+                            StrokeKind::Inside,
+                        );
                     }
                     PadKind::Tht => {
                         let r = (pw.max(ph) * 0.5 * self.zoom).max(4.5);
-                        if self.show_gnd_pour && pad.net != "GND" {
-                            p.circle_filled(ps, r + 2.5, substrate);
+                        if self.show_gnd_pour {
+                            p.circle_filled(ps, r + clr_px, substrate);
+                            if is_gnd_pad {
+                                let spoke_w = (0.26 * self.zoom).clamp(1.8, 3.6);
+                                let ext = r + clr_px + 1.2;
+                                p.line_segment([Pos2::new(ps.x - ext, ps.y), Pos2::new(ps.x + ext, ps.y)], Stroke::new(spoke_w, pour_spoke_col));
+                                p.line_segment([Pos2::new(ps.x, ps.y - ext), Pos2::new(ps.x, ps.y + ext)], Stroke::new(spoke_w, pour_spoke_col));
+                            }
                         }
                         let tht_col = if let Some(v) = pad_live_v {
                             if v >= 0.35 {
                                 live_voltage_color(v, &pad.net, CopperLayer::Front)
                             } else {
-                                Color32::from_rgb(142, 160, 182)
+                                Color32::from_rgb(138, 154, 174)
                             }
                         } else {
-                            Color32::from_rgb(232, 186, 78)
+                            Color32::from_rgb(224, 182, 84)
                         };
                         p.circle_filled(ps, r, tht_col);
-                        p.circle_filled(ps, (pad.drill * 0.5 * self.zoom).max(2.0), canvas_bg);
+                        p.circle_stroke(ps, r, Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 242, 198, 110)));
+                        p.circle_filled(ps, (pad.drill * 0.5 * self.zoom).max(2.0), drill_bore_col);
                     }
                 }
-                if self.zoom >= 20.0 && !pad.net.is_empty() {
+                // Only draw pad net text if it genuinely fits inside the pad (no more bleeding overlap!)
+                if pad_rect.width() >= 24.0 && pad_rect.height() >= 11.0 && !pad.net.is_empty() {
+                    let short_net: String = pad.net.chars().take((pad_rect.width() / 5.6) as usize).collect();
                     p.text(
                         ps,
                         Align2::CENTER_CENTER,
-                        &pad.net,
+                        short_net,
                         FontId::monospace(8.5),
                         Color32::from_rgb(18, 20, 24),
                     );
+                }
+            }
+
+            // Realistic Component Body Silhouette
+            if is_buzzer {
+                let bz_r = (6.0 * self.zoom).max(body_rect.width().max(body_rect.height()) * 0.52);
+                p.circle_filled(center + Vec2::new(1.4, 2.0), bz_r, Color32::from_rgba_unmultiplied(0, 0, 0, 85));
+                p.circle_filled(center, bz_r, Color32::from_rgb(26, 29, 36));
+                p.circle_stroke(center, bz_r, Stroke::new(1.3_f32, Color32::from_rgb(98, 108, 126)));
+                p.circle_stroke(center, bz_r * 0.82, Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)));
+                p.circle_filled(center, bz_r * 0.24, Color32::from_rgb(186, 162, 98));
+                p.circle_filled(center, bz_r * 0.14, Color32::from_rgb(12, 14, 18));
+            } else {
+                p.rect_filled(
+                    body_rect.translate(Vec2::new(1.2, 1.8)),
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 75),
+                );
+            }
+            if is_buzzer {
+                // Already painted cylindrical acoustic housing above
+            } else if is_usb {
+                // Brushed metallic USB shield shell
+                p.rect_filled(body_rect, CornerRadius::same(3), Color32::from_rgb(154, 162, 174));
+                p.rect_filled(
+                    body_rect.shrink2(Vec2::new(body_rect.width() * 0.12, body_rect.height() * 0.14)),
+                    CornerRadius::same(2),
+                    Color32::from_rgb(122, 130, 142),
+                );
+                p.rect_stroke(body_rect, CornerRadius::same(3), Stroke::new(1.1_f32, Color32::from_rgb(212, 220, 232)), StrokeKind::Inside);
+            } else if is_ic {
+                // Matte dark-epoxy IC package with crisp bevel & subtle silkscreen corners
+                p.rect_filled(body_rect, CornerRadius::same(3), Color32::from_rgb(28, 31, 38));
+                p.rect_stroke(body_rect, CornerRadius::same(3), Stroke::new(1.1_f32, Color32::from_rgb(76, 84, 98)), StrokeKind::Inside);
+                p.rect_stroke(
+                    body_rect.shrink(2.2),
+                    CornerRadius::same(2),
+                    Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                    StrokeKind::Inside,
+                );
+            } else if is_res {
+                // Realistic 0805/0603 resistor: silver tin end caps + dark ceramic center
+                let horiz = body_rect.width() >= body_rect.height();
+                p.rect_filled(body_rect, CornerRadius::same(2), Color32::from_rgb(188, 194, 204));
+                let inner = if horiz {
+                    body_rect.shrink2(Vec2::new(body_rect.width() * 0.22, 0.5))
+                } else {
+                    body_rect.shrink2(Vec2::new(0.5, body_rect.height() * 0.22))
+                };
+                p.rect_filled(inner, CornerRadius::same(1), Color32::from_rgb(32, 36, 44));
+                p.rect_stroke(body_rect, CornerRadius::same(2), Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(230, 236, 245, 90)), StrokeKind::Inside);
+            } else if is_cap {
+                // Realistic MLCC ceramic capacitor: silver end caps + warm tan dielectric center
+                let horiz = body_rect.width() >= body_rect.height();
+                p.rect_filled(body_rect, CornerRadius::same(2), Color32::from_rgb(188, 194, 204));
+                let inner = if horiz {
+                    body_rect.shrink2(Vec2::new(body_rect.width() * 0.22, 0.5))
+                } else {
+                    body_rect.shrink2(Vec2::new(0.5, body_rect.height() * 0.22))
+                };
+                p.rect_filled(inner, CornerRadius::same(1), Color32::from_rgb(156, 118, 72));
+                p.rect_stroke(body_rect, CornerRadius::same(2), Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(238, 218, 185, 85)), StrokeKind::Inside);
+            } else if is_sw {
+                // Tactile switch: metallic bezel + circular plunger
+                p.rect_filled(body_rect, CornerRadius::same(3), Color32::from_rgb(162, 168, 178));
+                p.rect_filled(body_rect.shrink(2.0), CornerRadius::same(2), Color32::from_rgb(44, 48, 56));
+                let pr = (body_rect.width().min(body_rect.height()) * 0.30).max(3.0);
+                p.circle_filled(center, pr, Color32::from_rgb(26, 29, 35));
+                p.circle_stroke(center, pr, Stroke::new(1.0_f32, Color32::from_rgb(120, 128, 142)));
+            } else if is_hdr {
+                // Dark shrouded pin header housing
+                p.rect_filled(body_rect, CornerRadius::same(2), Color32::from_rgba_unmultiplied(26, 30, 38, 220));
+                p.rect_stroke(body_rect, CornerRadius::same(2), Stroke::new(1.1_f32, Color32::from_rgb(182, 190, 204)), StrokeKind::Inside);
+            } else {
+                p.rect_filled(body_rect, CornerRadius::same(2), Color32::from_rgba_unmultiplied(30, 34, 44, 225));
+                p.rect_stroke(body_rect, CornerRadius::same(2), Stroke::new(1.0_f32, Color32::from_rgb(176, 188, 204)), StrokeKind::Inside);
+            }
+
+            // Pin 1 dimple / dot on ICs & polarized parts
+            if is_ic || is_hdr {
+                if let Some(p1) = comp.pads.first() {
+                    let (px, py) = comp.pad_world_pos(p1);
+                    let p1s = self.world_to_screen(rect, px, py);
+                    let dir = (center - p1s).normalized();
+                    p.circle_filled(p1s + dir * (self.zoom * 1.05).min(11.0), 2.3, Color32::from_rgb(245, 210, 96));
                 }
             }
 
@@ -3852,7 +4316,6 @@ impl PcbPanel {
                 let bright = live_part.map(|s| s.brightness.clamp(0.0, 1.0)).unwrap_or(0.0);
                 let lr = (self.zoom * 0.72).clamp(4.5, 13.0);
                 if live_on && bright > 0.02 {
-                    // Multi-ring radial glow halo right on the routed PCB!
                     p.circle_filled(
                         center,
                         lr * (2.6 + bright * 1.6),
@@ -3882,38 +4345,57 @@ impl PcbPanel {
                         }
                     }
                 } else {
-                    // Dim unlit LED die
-                    p.circle_filled(center, lr * 0.85, base.gamma_multiply(0.28));
-                    p.circle_stroke(center, lr * 0.85, Stroke::new(1.0, base.gamma_multiply(0.55)));
+                    p.circle_filled(center, lr * 0.85, base.gamma_multiply(0.32));
+                    p.circle_stroke(center, lr * 0.85, Stroke::new(1.0_f32, base.gamma_multiply(0.62)));
                 }
             }
 
-            // Silkscreen RefDes & Value
-            p.text(
-                center - Vec2::new(0.0, if self.zoom > 7.5 { 4.5 } else { 0.0 }),
-                Align2::CENTER_CENTER,
-                &comp.refdes,
-                FontId::monospace((self.zoom * 1.15).clamp(9.0, 14.0)),
-                Color32::from_rgb(242, 245, 250),
-            );
-            if self.zoom > 7.5 {
+            // Crisp Silkscreen RefDes & Value — placed cleanly (inside large ICs, floating neatly above tiny passives!)
+            let large_body = body_rect.width() >= 44.0 && body_rect.height() >= 26.0;
+            if large_body {
                 p.text(
-                    center + Vec2::new(0.0, 6.5),
+                    center - Vec2::new(0.0, 5.5),
                     Align2::CENTER_CENTER,
-                    &comp.value,
-                    FontId::monospace(9.0),
-                    Color32::from_rgb(170, 184, 200),
+                    &comp.refdes,
+                    FontId::monospace((self.zoom * 1.1).clamp(9.5, 13.0)),
+                    Color32::from_rgb(236, 240, 246),
+                );
+                if self.zoom > 7.0 && !comp.value.is_empty() {
+                    let max_ch = (body_rect.width() / 6.2).max(4.0) as usize;
+                    let short_val: String = comp.value.chars().take(max_ch).collect();
+                    p.text(
+                        center + Vec2::new(0.0, 6.5),
+                        Align2::CENTER_CENTER,
+                        short_val,
+                        FontId::monospace(8.5),
+                        Color32::from_rgb(152, 166, 184),
+                    );
+                }
+            } else if self.zoom >= 5.5 {
+                // Float refdes crisply right above small 0805/header bodies so it never collides with pads
+                let lbl_pos = Pos2::new(center.x, body_rect.min.y - 6.5);
+                p.text(
+                    lbl_pos,
+                    Align2::CENTER_CENTER,
+                    &comp.refdes,
+                    FontId::monospace(8.8),
+                    Color32::from_rgba_unmultiplied(226, 232, 242, 220),
                 );
             }
         }
 
-        // Gold Ratsnest airwires (cached on board edits & GND pour toggles)
+        // Delicate cyan-white Ratsnest airwires (Altium/Flux look — zero visual noise)
         if self.show_ratsnest {
-            let rat_col = Color32::from_rgba_unmultiplied(245, 200, 66, 190);
-            for (_, p1, p2) in &self.cached_ratsnest {
+            for (net, p1, p2) in &self.cached_ratsnest {
                 let a = self.world_to_screen(rect, p1.0, p1.1);
                 let b = self.world_to_screen(rect, p2.0, p2.1);
-                p.line_segment([a, b], Stroke::new(1.15, rat_col));
+                let hl = active_hl_net.is_some_and(|n| !net.is_empty() && n == net);
+                let rat_col = if hl {
+                    Color32::from_rgba_unmultiplied(255, 224, 112, 235)
+                } else {
+                    Color32::from_rgba_unmultiplied(148, 222, 255, 105)
+                };
+                p.line_segment([a, b], Stroke::new(if hl { 1.4_f32 } else { 0.85_f32 }, rat_col));
             }
         }
 
@@ -3926,11 +4408,11 @@ impl PcbPanel {
                 let a = self.world_to_screen(rect, *sx, *sy);
                 let m = self.world_to_screen(rect, mx, my);
                 let b = self.world_to_screen(rect, tx, ty);
-                let col = self.active_layer.color().gamma_multiply(0.85);
+                let col = self.active_layer.color().gamma_multiply(0.9);
                 let w = (self.active_track_width() * self.zoom).max(2.0);
                 p.line_segment([a, m], Stroke::new(w, col));
                 p.line_segment([m, b], Stroke::new(w, col));
-                p.circle_stroke(b, 5.0, Stroke::new(1.5, Color32::WHITE));
+                p.circle_stroke(b, 5.0, Stroke::new(1.5_f32, Color32::WHITE));
             }
         }
 
@@ -3959,7 +4441,7 @@ impl PcbPanel {
             p.text(pos, Align2::CENTER_CENTER, format!("{}", pin.id), FontId::monospace(9.5), col);
         }
 
-        // DRC violation markers
+        // Crisp translucent DRC diamond badges (instead of clunky raw red X circles)
         if self.show_drc {
             for v in &self.drc_violations {
                 let pos = self.world_to_screen(rect, v.x, v.y);
@@ -3968,10 +4450,57 @@ impl PcbPanel {
                     "WARN" => pal.amber,
                     _ => Color32::from_rgb(245, 198, 66),
                 };
-                p.circle_stroke(pos, 7.0, Stroke::new(1.8, col));
-                p.line_segment([pos + Vec2::new(-4.0, -4.0), pos + Vec2::new(4.0, 4.0)], Stroke::new(1.6, col));
-                p.line_segment([pos + Vec2::new(4.0, -4.0), pos + Vec2::new(-4.0, 4.0)], Stroke::new(1.6, col));
+                let r = 6.0_f32;
+                let diamond = vec![
+                    Pos2::new(pos.x, pos.y - r),
+                    Pos2::new(pos.x + r, pos.y),
+                    Pos2::new(pos.x, pos.y + r),
+                    Pos2::new(pos.x - r, pos.y),
+                ];
+                p.add(egui::Shape::convex_polygon(
+                    diamond.clone(),
+                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 46),
+                    Stroke::new(1.4_f32, col),
+                ));
+                p.circle_filled(pos, 1.8, col);
             }
+        }
+
+        // Sleek floating CAD status strip pinned cleanly to the bottom edge of the canvas
+        let bar_h = 22.0_f32;
+        let bar_rect = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - bar_h), rect.max);
+        p.rect_filled(bar_rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(12, 15, 21, 232));
+        p.hline(bar_rect.x_range(), bar_rect.min.y, Stroke::new(1.0_f32, pal.border));
+        let coords = match cursor_mm {
+            Some((cx, cy)) => format!("X:{cx:6.2}  Y:{cy:6.2} mm"),
+            None => "X:  —     Y:  —   mm".into(),
+        };
+        let net_str = match active_hl_net {
+            Some(n) => format!("  ·  NET: {n}"),
+            None => String::new(),
+        };
+        let left_status = format!(
+            "{}  ·  Grid {:.2} mm  ·  {:.0}%{}",
+            coords,
+            self.grid_mm,
+            (self.zoom / 8.5 * 100.0).clamp(10.0, 2000.0),
+            net_str
+        );
+        p.text(
+            Pos2::new(bar_rect.min.x + 10.0, bar_rect.center().y),
+            Align2::LEFT_CENTER,
+            left_status,
+            FontId::monospace(10.0),
+            if active_hl_net.is_some() { Color32::from_rgb(255, 218, 120) } else { pal.dim },
+        );
+        if bar_rect.width() > 380.0 && !self.status_msg.is_empty() {
+            p.text(
+                Pos2::new(bar_rect.max.x - 10.0, bar_rect.center().y),
+                Align2::RIGHT_CENTER,
+                &self.status_msg,
+                FontId::proportional(10.0),
+                pal.dim,
+            );
         }
 
         // Phase 2: Floating Live Renode Hover Probe Tooltip (Pad / Track / Part)

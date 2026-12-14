@@ -7,8 +7,9 @@ use crate::strata::{
 };
 use crate::types::{
     EffortMode, ModelEntry, PanelId, PermissionMode, TimelineItem, TimelineKind, ToolDecl,
-    UiCommand, UiEvent,
+    UiCommand, UiEvent, VoiceStatus,
 };
+use crate::voice::{parse_voice_status, voice_tools_subset, VoiceRuntime};
 use crate::win_native;
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{Receiver, Sender};
@@ -141,6 +142,8 @@ async fn engine_main(
     let strata: Arc<AsyncMutex<Option<StrataRuntime>>> = Arc::new(AsyncMutex::new(None));
     let strata_http: Arc<AsyncMutex<Option<StrataHttpRuntime>>> = Arc::new(AsyncMutex::new(None));
     let strata_in_flight = Arc::new(AtomicUsize::new(0));
+    let voice: Arc<AsyncMutex<Option<Arc<VoiceRuntime>>>> = Arc::new(AsyncMutex::new(None));
+    let voice_gen = Arc::new(AtomicU64::new(0));
     let mcp = Arc::new(McpManager::new());
     let history: Arc<AsyncMutex<Vec<Value>>> = Arc::new(AsyncMutex::new(Vec::new()));
     let turn_lock: Arc<AsyncMutex<()>> = Arc::new(AsyncMutex::new(()));
@@ -253,6 +256,12 @@ async fn engine_main(
                 if let Some(ref ab) = active_abort {
                     ab.store(true, Ordering::SeqCst);
                 }
+                let voice_c = voice.clone();
+                tokio::spawn(async move {
+                    if let Some(ref v) = *voice_c.lock().await {
+                        let _ = v.send_json(&json!({ "type": "barge_in" }));
+                    }
+                });
             }
             UiCommand::NewConversation => {
                 turn_gen.fetch_add(1, Ordering::AcqRel);
@@ -260,8 +269,12 @@ async fn engine_main(
                     ab.store(true, Ordering::SeqCst);
                 }
                 let hist_c = history.clone();
+                let voice_c = voice.clone();
                 tokio::spawn(async move {
                     hist_c.lock().await.clear();
+                    if let Some(ref v) = *voice_c.lock().await {
+                        let _ = v.send_json(&json!({ "type": "reset" }));
+                    }
                 });
             }
             UiCommand::SetModel(m) => {
@@ -327,10 +340,24 @@ async fn engine_main(
                 let active_id = cfg.active_model_id();
                 let strata_c = strata.clone();
                 let strata_http_c = strata_http.clone();
+                let voice_c = voice.clone();
+                let voice_gen_c = voice_gen.clone();
                 let http_c = http.clone();
                 let tx_c = evt_tx.clone();
                 let wake_c = wake.clone();
                 tokio::spawn(async move {
+                    // Never collide Plato-v4 VRAM with Plato-Duplex Voice on 24 GB GPU
+                    if let Some(v_old) = voice_c.lock().await.take() {
+                        voice_gen_c.fetch_add(1, Ordering::AcqRel);
+                        let _ = tokio::task::spawn_blocking(move || v_old.shutdown()).await;
+                        emit(&tx_c, &wake_c, UiEvent::VoiceState {
+                            status: VoiceStatus::Off,
+                            detail: None,
+                            rms: 0.0,
+                            step_ms: 0.0,
+                        });
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
                     if cfg.is_strata_http_model(&active_id) {
                         let cfg_path = PathBuf::from(active_id.strip_prefix("local:").unwrap_or(&active_id));
                         let mut g = strata_http_c.lock().await;
@@ -478,6 +505,386 @@ async fn engine_main(
                     emit(&tx_c, &wake_c, UiEvent::Toast(res));
                 });
             }
+            UiCommand::StopVoice => {
+                let voice_c = voice.clone();
+                let voice_gen_c = voice_gen.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    voice_gen_c.fetch_add(1, Ordering::AcqRel);
+                    if let Some(v_old) = voice_c.lock().await.take() {
+                        let _ = tokio::task::spawn_blocking(move || v_old.shutdown()).await;
+                        emit(&tx_c, &wake_c, UiEvent::Toast("Plato Voice off — VRAM freed".into()));
+                    }
+                    emit(&tx_c, &wake_c, UiEvent::VoiceState {
+                        status: VoiceStatus::Off,
+                        detail: None,
+                        rms: 0.0,
+                        step_ms: 0.0,
+                    });
+                });
+            }
+            UiCommand::SetVoiceMuted(muted) => {
+                let voice_c = voice.clone();
+                tokio::spawn(async move {
+                    if let Some(ref v) = *voice_c.lock().await {
+                        let _ = v.send_json(&json!({ "type": "mute", "muted": muted }));
+                    }
+                });
+            }
+            UiCommand::VoiceBargeIn => {
+                let voice_c = voice.clone();
+                tokio::spawn(async move {
+                    if let Some(ref v) = *voice_c.lock().await {
+                        let _ = v.send_json(&json!({ "type": "barge_in" }));
+                    }
+                });
+            }
+            UiCommand::ToggleVoice { cwd, open_panels } => {
+                let cfg = config.read().clone();
+                let strata_c = strata.clone();
+                let strata_http_c = strata_http.clone();
+                let voice_c = voice.clone();
+                let voice_gen_c = voice_gen.clone();
+                let hist_c = history.clone();
+                let mcp_c = mcp.clone();
+                let http_c = http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    // Toggle OFF if already active
+                    if let Some(v_old) = voice_c.lock().await.take() {
+                        voice_gen_c.fetch_add(1, Ordering::AcqRel);
+                        let _ = tokio::task::spawn_blocking(move || v_old.shutdown()).await;
+                        emit(&tx_c, &wake_c, UiEvent::VoiceState {
+                            status: VoiceStatus::Off,
+                            detail: None,
+                            rms: 0.0,
+                            step_ms: 0.0,
+                        });
+                        emit(&tx_c, &wake_c, UiEvent::Toast("Plato Voice off — VRAM freed".into()));
+                        return;
+                    }
+
+                    let my_vgen = voice_gen_c.fetch_add(1, Ordering::AcqRel) + 1;
+                    emit(&tx_c, &wake_c, UiEvent::VoiceState {
+                        status: VoiceStatus::Loading,
+                        detail: Some("Freeing GPU VRAM for Plato Voice...".into()),
+                        rms: 0.0,
+                        step_ms: 0.0,
+                    });
+
+                    // Unload Strata / Plato-v4 (:8080) cleanly so we never collide on 24 GB RX 7900 XTX
+                    let mut freed_any = false;
+                    let s1 = strata_c.lock().await.take();
+                    let s2 = strata_http_c.lock().await.take();
+                    if s1.is_some() || s2.is_some() {
+                        freed_any = true;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Some(mut rt) = s1 {
+                                rt.shutdown();
+                            }
+                            if let Some(mut rt) = s2 {
+                                rt.shutdown();
+                            }
+                        })
+                        .await;
+                        emit(&tx_c, &wake_c, UiEvent::StrataState {
+                            loaded: false,
+                            active_effort: None,
+                            tok_s: None,
+                        });
+                    }
+                    if cfg.comfy_vram_handoff && !cfg.comfy_url.is_empty() {
+                        let _ = free_comfy_vram(&http_c, &cfg.comfy_url).await;
+                    }
+                    if freed_any {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    if voice_gen_c.load(Ordering::Acquire) != my_vgen {
+                        return;
+                    }
+
+                    let avail_mcp: Vec<(String, usize)> = mcp_c
+                        .server_summary()
+                        .await
+                        .into_iter()
+                        .filter(|(srv, _)| srv != "filesystem")
+                        .collect();
+                    let mut init_toolkits = std::collections::HashSet::<String>::new();
+                    for &pid in &open_panels {
+                        if let Some(tk) = panel_toolkit_name(pid) {
+                            init_toolkits.insert(tk.to_string());
+                        }
+                    }
+                    let mut extra_init: Vec<ToolDecl> = Vec::new();
+                    if init_toolkits.contains("pcb") {
+                        extra_init.extend(pcb_toolkit_tools());
+                    }
+                    if init_toolkits.contains("sim") {
+                        extra_init.extend(sim_toolkit_tools());
+                    }
+                    let vtools = voice_tools_subset(&core_tools(&avail_mcp), &extra_init);
+                    let hist_snap = hist_c.lock().await.clone();
+
+                    let cwd_spawn = cwd.clone();
+                    let panels_spawn = open_panels.clone();
+                    let spawned = tokio::task::spawn_blocking(move || {
+                        VoiceRuntime::spawn(cwd_spawn, panels_spawn, &vtools, &hist_snap)
+                    })
+                    .await;
+
+                    let (rt, stdout) = match spawned {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(e)) => {
+                            emit(&tx_c, &wake_c, UiEvent::VoiceState {
+                                status: VoiceStatus::Off,
+                                detail: None,
+                                rms: 0.0,
+                                step_ms: 0.0,
+                            });
+                            emit(&tx_c, &wake_c, UiEvent::Toast(format!("Plato Voice failed: {e}")));
+                            return;
+                        }
+                        Err(e) => {
+                            emit(&tx_c, &wake_c, UiEvent::VoiceState {
+                                status: VoiceStatus::Off,
+                                detail: None,
+                                rms: 0.0,
+                                step_ms: 0.0,
+                            });
+                            emit(&tx_c, &wake_c, UiEvent::Toast(format!("Plato Voice task error: {e}")));
+                            return;
+                        }
+                    };
+
+                    let rt = Arc::new(rt);
+                    if voice_gen_c.load(Ordering::Acquire) != my_vgen {
+                        rt.shutdown();
+                        return;
+                    }
+                    *voice_c.lock().await = Some(rt.clone());
+
+                    // Background stdout JSON-lines pump -> drives unified Chat timeline + Gear-2 tools
+                    let rt_reader = rt.clone();
+                    let voice_slot = voice_c.clone();
+                    let vgen_reader = voice_gen_c.clone();
+                    let hist_r = hist_c.clone();
+                    let mcp_r = mcp_c.clone();
+                    let http_r = http_c.clone();
+                    let tx_r = tx_c.clone();
+                    let wake_r = wake_c.clone();
+                    let cwd_r = cwd.clone();
+                    let handle = tokio::runtime::Handle::current();
+
+                    tokio::task::spawn_blocking(move || {
+                        use std::io::{BufRead, BufReader};
+                        let reader = BufReader::new(stdout);
+                        let active_toolkits = Arc::new(AsyncMutex::new(init_toolkits));
+                        for line in reader.lines() {
+                            if vgen_reader.load(Ordering::Acquire) != my_vgen {
+                                break;
+                            }
+                            let Ok(line) = line else { break };
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                            match ev_type {
+                                "status" => {
+                                    let st = parse_voice_status(
+                                        ev.get("state").and_then(|v| v.as_str()).unwrap_or("off"),
+                                    );
+                                    let detail = ev.get("detail").and_then(|v| v.as_str()).map(|s| s.to_string());
+                                    let rms = ev.get("rms").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    let step_ms = ev.get("step_ms").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                                    emit(&tx_r, &wake_r, UiEvent::VoiceState {
+                                        status: st,
+                                        detail,
+                                        rms,
+                                        step_ms,
+                                    });
+                                }
+                                "user_transcript" => {
+                                    let text = ev.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                                    if !text.is_empty() {
+                                        let h = hist_r.clone();
+                                        let t_clone = text.clone();
+                                        handle.spawn(async move {
+                                            h.lock().await.push(json!({ "role": "user", "content": t_clone }));
+                                        });
+                                        emit(&tx_r, &wake_r, UiEvent::VoiceUserTranscript(text));
+                                    }
+                                }
+                                "assistant_start" => {
+                                    emit(&tx_r, &wake_r, UiEvent::StreamStart);
+                                }
+                                "assistant_delta" => {
+                                    if let Some(d) = ev.get("delta").and_then(|v| v.as_str()) {
+                                        if !d.is_empty() {
+                                            emit(&tx_r, &wake_r, UiEvent::TextDelta(d.to_string()));
+                                        }
+                                    }
+                                }
+                                "assistant_done" => {
+                                    let text = ev.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                                    if !text.is_empty() {
+                                        let h = hist_r.clone();
+                                        handle.spawn(async move {
+                                            h.lock().await.push(json!({ "role": "assistant", "content": text }));
+                                        });
+                                    }
+                                    emit(&tx_r, &wake_r, UiEvent::StreamDone);
+                                }
+                                "barge_in" => {
+                                    let partial = ev.get("partial_text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                                    if !partial.is_empty() {
+                                        let h = hist_r.clone();
+                                        handle.spawn(async move {
+                                            h.lock().await.push(json!({
+                                                "role": "assistant",
+                                                "content": format!("{partial}… [interrupted]")
+                                            }));
+                                        });
+                                    }
+                                    emit(&tx_r, &wake_r, UiEvent::VoiceBargeIn);
+                                }
+                                "tool_call" => {
+                                    let id = ev
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("vcall")
+                                        .to_string();
+                                    let name = ev
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let args = ev.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                                    if !name.is_empty() {
+                                        let summary = summarize_tool_call(&name, &args);
+                                        let args_json = serde_json::to_string_pretty(&args).unwrap_or_else(|_| "{}".into());
+                                        emit(&tx_r, &wake_r, UiEvent::ToolUse {
+                                            id: id.clone(),
+                                            name: name.clone(),
+                                            summary,
+                                            args_json,
+                                        });
+                                        let rt_t = rt_reader.clone();
+                                        let cwd_t = cwd_r.clone();
+                                        let http_t = http_r.clone();
+                                        let mcp_t = mcp_r.clone();
+                                        let tk_t = active_toolkits.clone();
+                                        let tx_t = tx_r.clone();
+                                        let wake_t = wake_r.clone();
+                                        let hist_t = hist_r.clone();
+                                        handle.spawn(async move {
+                                            let abort_t = Arc::new(AtomicBool::new(false));
+                                            let mut tk_guard = tk_t.lock().await;
+                                            let prev_tk_len = tk_guard.len();
+                                            let (out, is_err, _imgs) = execute_tool(
+                                                &name,
+                                                args.clone(),
+                                                &cwd_t,
+                                                &http_t,
+                                                &mcp_t,
+                                                &mut tk_guard,
+                                                &abort_t,
+                                                &tx_t,
+                                                &wake_t,
+                                            )
+                                            .await;
+                                            let mut added_tools_json: Vec<Value> = Vec::new();
+                                            if tk_guard.len() > prev_tk_len || name == "jac__use_toolkit" || name == "jac__ui_open_panel" {
+                                                let mut extra: Vec<ToolDecl> = Vec::new();
+                                                if tk_guard.contains("pcb") {
+                                                    extra.extend(pcb_toolkit_tools());
+                                                }
+                                                if tk_guard.contains("sim") {
+                                                    extra.extend(sim_toolkit_tools());
+                                                }
+                                                extra.extend(mcp_t.tools_for_toolkits(&tk_guard).await);
+                                                for td in extra {
+                                                    if td.name.starts_with("mcp__filesystem__") {
+                                                        continue;
+                                                    }
+                                                    added_tools_json.push(json!({
+                                                        "type": "function",
+                                                        "function": {
+                                                            "name": td.name,
+                                                            "description": td.description,
+                                                            "parameters": td.parameters,
+                                                        }
+                                                    }));
+                                                }
+                                            }
+                                            drop(tk_guard);
+                                            let capped = cap_tool_output(out, MAX_TOOL_OUTPUT_CHARS);
+                                            emit(&tx_t, &wake_t, UiEvent::ToolResult {
+                                                id: id.clone(),
+                                                content: capped.clone(),
+                                                is_error: is_err,
+                                            });
+                                            {
+                                                let mut h = hist_t.lock().await;
+                                                h.push(json!({
+                                                    "role": "assistant",
+                                                    "content": "",
+                                                    "tool_calls": [{
+                                                        "id": id,
+                                                        "type": "function",
+                                                        "function": {
+                                                            "name": name,
+                                                            "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
+                                                        }
+                                                    }]
+                                                }));
+                                                h.push(json!({
+                                                    "role": "tool",
+                                                    "tool_call_id": id,
+                                                    "name": name,
+                                                    "content": capped,
+                                                }));
+                                            }
+                                            let _ = rt_t.send_json(&json!({
+                                                "type": "tool_response",
+                                                "id": id,
+                                                "name": name,
+                                                "content": capped,
+                                                "added_tools": added_tools_json,
+                                            }));
+                                        });
+                                    }
+                                }
+                                "error" => {
+                                    let msg = ev.get("message").and_then(|v| v.as_str()).unwrap_or("Voice bridge error");
+                                    emit(&tx_r, &wake_r, UiEvent::Toast(format!("Plato Voice: {msg}")));
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        if vgen_reader.load(Ordering::Acquire) == my_vgen {
+                            let vs = voice_slot.clone();
+                            let tx_end = tx_r.clone();
+                            let wake_end = wake_r.clone();
+                            handle.spawn(async move {
+                                let _ = vs.lock().await.take();
+                                emit(&tx_end, &wake_end, UiEvent::VoiceState {
+                                    status: VoiceStatus::Off,
+                                    detail: None,
+                                    rms: 0.0,
+                                    step_ms: 0.0,
+                                });
+                            });
+                        }
+                    });
+                });
+            }
             UiCommand::SendPrompt {
                 prompt,
                 images,
@@ -498,6 +905,8 @@ async fn engine_main(
                 let cfg = config.read().clone();
                 let strata_c = strata.clone();
                 let strata_http_c = strata_http.clone();
+                let voice_c = voice.clone();
+                let voice_gen_c = voice_gen.clone();
                 let in_flight_c = strata_in_flight.clone();
                 let mcp_c = mcp.clone();
                 let hist_c = history.clone();
@@ -508,6 +917,36 @@ async fn engine_main(
                 let wake_c = wake.clone();
 
                 tokio::spawn(async move {
+                    // Seamless Voice <-> Typing: if Plato Voice is live and this is a text turn,
+                    // inject it straight into the active full-duplex session (zero VRAM reload!).
+                    let active_voice = voice_c.lock().await.clone();
+                    if let Some(v_rt) = active_voice {
+                        if v_rt.is_alive() {
+                            if images.is_empty() {
+                                hist_c.lock().await.push(json!({ "role": "user", "content": prompt }));
+                                if let Err(e) = v_rt.send_json(&json!({ "type": "user_text", "text": prompt })) {
+                                    emit(&tx_c, &wake_c, UiEvent::StreamError(format!("Voice send failed: {e}")));
+                                }
+                                return;
+                            } else {
+                                // User attached an image — cleanly pause Voice so vision model gets full VRAM
+                                voice_gen_c.fetch_add(1, Ordering::AcqRel);
+                                let _ = voice_c.lock().await.take();
+                                let _ = tokio::task::spawn_blocking(move || v_rt.shutdown()).await;
+                                emit(&tx_c, &wake_c, UiEvent::VoiceState {
+                                    status: VoiceStatus::Off,
+                                    detail: None,
+                                    rms: 0.0,
+                                    step_ms: 0.0,
+                                });
+                                emit(&tx_c, &wake_c, UiEvent::Toast("Paused Plato Voice for image message".into()));
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                        } else {
+                            let _ = voice_c.lock().await.take();
+                        }
+                    }
+
                     let _turn_guard = turn_lock_c.lock().await;
                     if turn_gen_c.load(Ordering::Acquire) != my_gen || my_abort.load(Ordering::Acquire) {
                         return;
@@ -537,6 +976,9 @@ async fn engine_main(
                 });
             }
         }
+    }
+    if let Some(v) = voice.lock().await.take() {
+        v.shutdown();
     }
     if let Some(mut rt) = strata.lock().await.take() {
         rt.shutdown();
@@ -819,7 +1261,7 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
         },
         ToolDecl {
             name: "jac__screenshot".into(),
-            description: "Capture the live Windows screen. Defaults to mode=\"ocr\" (in-process WinRT OCR with [x,y wxh] pixel coordinates, 0 GPU). Pass mode=\"both\" or \"vision\" for visual layout/colors/graphics.".into(),
+            description: "Capture the live desktop screen (native Wayland/X11 on Linux, CoreGraphics on macOS, Win32 GDI+OCR on Windows). Defaults to mode=\"ocr\" (attaches text OCR if available); pass mode=\"both\" or \"vision\" to save & inspect visual layout/graphics.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -829,19 +1271,19 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
         },
         ToolDecl {
             name: "jac__desktop_observe".into(),
-            description: "Inspect the live Windows desktop for GUI automation: extracts the Win32 UIAutomation accessibility tree (buttons, inputs, tabs, menus, links with exact screen coordinates) + visible window list + Set-of-Mark [1][2][3] numbered screenshot so you can click reliably by `elem_id`.".into(),
+            description: "Inspect the live desktop for GUI automation: extracts the live accessibility tree (AT-SPI on Linux, AX on macOS, UIAutomation on Windows) + visible window list + Set-of-Mark [1][2][3] numbered screenshot so you can verify GUI windows or click by `elem_id`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "window": { "type": "string", "description": "Optional window title substring to target (defaults to current foreground window)." },
+                    "window": { "type": "string", "description": "Optional window title substring to target (defaults to current foreground/desktop)." },
                     "include_som": { "type": "boolean", "description": "Default true: draw numbered [1][2][3] Set-of-Mark badges on the screenshot." },
-                    "include_image": { "type": "boolean", "description": "Default true: attach the annotated screenshot to vision input (set false for text-only UIA tree inspection)." }
+                    "include_image": { "type": "boolean", "description": "Default true: attach the annotated screenshot to vision input (set false for text-only accessibility tree inspection)." }
                 }
             }),
         },
         ToolDecl {
             name: "jac__desktop_act".into(),
-            description: "Perform a native Windows GUI action via Win32 SendInput with automatic screen-change verification. Prefer `elem_id` from the latest `jac__desktop_observe` call over raw `x,y` pixels.".into(),
+            description: "Perform a native desktop GUI action (launch_app, focus_window, click, type_text, hotkey, scroll, wait) with automatic verification. Prefer `elem_id` from `jac__desktop_observe` over raw `x,y` pixels.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -879,7 +1321,7 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
         },
         ToolDecl {
             name: "jac__ui_open_panel".into(),
-            description: "Open a JAC panel tab (projects, workflow, models, music, mcp, pcb, schematic, sim, cad, capture, stocks, neuro, zeldovich, vesuvius, setup, settings). By default opens split beside Chat so the user can keep chatting while watching the panel. Also auto-loads that tab's toolkit.".into(),
+            description: "Open a JAC panel tab (browser, projects, workflow, models, music, mcp, pcb, schematic, sim, cad, capture, stocks, neuro, zeldovich, vesuvius, setup, settings). By default opens split beside Chat so the user can keep chatting while watching the panel (e.g. 'browser' opens the live embedded Chrome pane right next to Chat). Also auto-loads that tab's toolkit.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1067,11 +1509,25 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
         },
         ToolDecl {
             name: "jac__write_file".into(),
-            description: "Write UTF-8 text to a file on disk.".into(),
+            description: "Write UTF-8 text to a file on disk (automatically opens/updates code files in JAC's split Code Editor beside Chat).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
                 "required": ["path", "content"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__edit_file".into(),
+            description: "Surgically replace an exact `old_text` snippet with `new_text` in an existing UTF-8 file (never use `sed -i` for code edits; automatically refreshes JAC's split Code Editor).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_text": { "type": "string", "description": "Exact existing snippet to replace (include a few surrounding lines so it is unique)." },
+                    "new_text": { "type": "string", "description": "Drop-in replacement snippet." },
+                    "replace_all": { "type": "boolean", "description": "Optional (default false): replace every occurrence of old_text." }
+                },
+                "required": ["path", "old_text", "new_text"]
             }),
         },
         ToolDecl {
@@ -1482,6 +1938,24 @@ fn pcb_toolkit_tools() -> Vec<ToolDecl> {
             }),
         },
         ToolDecl {
+            name: "jac__pcb_rules".into(),
+            description: "Query JAC's 30-rule EE PCB Design Knowledge Base (power, mcu, usb) for quantified layout constraints, good/bad examples, and verification checks before designing or reviewing a board.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "scene": { "type": "string", "enum": ["all", "power", "mcu", "usb"], "description": "Rule domain (default 'all')." },
+                    "query": { "type": "string", "description": "Optional keywords (e.g. 'decoupling ldo usb cc crystal esd')." },
+                    "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+                    "limit": { "type": "integer", "description": "Max rules to return (default 12, max 30)." }
+                }
+            }),
+        },
+        ToolDecl {
+            name: "jac__pcb_audit".into(),
+            description: "Run deterministic EE/DFM geometry audit on the live PCB (:5051) against the PCB knowledge base: decoupling cap distance to IC VDD pins, power trace widths, USB D+/D- length skew, USB-C dual CC1/CC2 pull-downs, crystal proximity, and GND pour presence.".into(),
+            parameters: json!({ "type": "object", "properties": {} }),
+        },
+        ToolDecl {
             name: "jac__pcb_erc".into(),
             description: "Run Electrical Rules Check (ERC) on the schematic to find unconnected pins, duplicate refs, output conflicts, and unpowered rails.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
@@ -1630,7 +2104,8 @@ async fn ensure_pcb_server(http: &reqwest::Client) -> Result<()> {
     }
     let script = find_pcb_tools_script()
         .ok_or_else(|| anyhow!("PCB server :5051 is offline and server/pcb_tools.py was not found"))?;
-    let mut cmd = std::process::Command::new("python");
+    let py_cmd = if cfg!(windows) { "python" } else { "python3" };
+    let mut cmd = std::process::Command::new(py_cmd);
     cmd.arg(&script)
         .arg("5051")
         .stdin(std::process::Stdio::null())
@@ -1672,10 +2147,25 @@ async fn call_pcb_rpc(http: &reqwest::Client, tool: &str, args: Value) -> Result
     let status = resp.status();
     let v: Value = resp.json().await?;
     if !status.is_success() || v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
-        let err = v
-            .get("error")
-            .and_then(|x| x.as_str())
-            .unwrap_or("PCB server error");
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(s) = v.get("error").and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                parts.push(s.to_string());
+            }
+        }
+        for key in ["comp_errors", "wire_errors", "errors"] {
+            if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
+                let items: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+                if !items.is_empty() {
+                    parts.push(format!("{key}: {}", items.join("; ")));
+                }
+            }
+        }
+        let err = if parts.is_empty() {
+            "PCB server error".to_string()
+        } else {
+            parts.join(" | ")
+        };
         return Err(anyhow!("{err}"));
     }
     Ok(v)
@@ -2394,8 +2884,10 @@ async fn execute_tool(
                         cands.push(PathBuf::from(&cfg.sim_repo_path));
                     }
                     if let Some(home) = dirs::home_dir() {
+                        cands.push(home.join("Projects").join("Peripheral Pretender"));
                         cands.push(home.join("Desktop").join("Projects").join("Peripheral Pretender"));
                     }
+                    cands.push(PathBuf::from("/vault/Projects/Peripheral Pretender"));
                     cands.push(PathBuf::from(r"C:\Users\Black Mamba\Desktop\Projects\Peripheral Pretender"));
                     cands.push(PathBuf::from(r"E:\pp-wt\jac-renode"));
                     cands
@@ -2412,7 +2904,15 @@ async fn execute_tool(
                         let dev_for_cmd = dev_q.clone();
                         let pkg_for_cmd = pkg_opt.clone();
                         let run = tokio::task::spawn_blocking(move || {
-                            let mut cmd = std::process::Command::new("py");
+                            let py_exe: PathBuf = if cfg!(windows) {
+                                PathBuf::from("py")
+                            } else {
+                                dirs::home_dir()
+                                    .map(|h| h.join("venvs/jac-mcp/bin/python"))
+                                    .filter(|p| p.is_file())
+                                    .unwrap_or_else(|| PathBuf::from("python3"))
+                            };
+                            let mut cmd = std::process::Command::new(py_exe);
                             cmd.current_dir(&repo_dir)
                                 .arg("scripts/synthesize_chip.py")
                                 .arg(&dev_for_cmd)
@@ -2558,8 +3058,68 @@ async fn execute_tool(
                 let _ = std::fs::create_dir_all(parent);
             }
             match std::fs::write(&full, content) {
-                Ok(_) => (format!("Wrote {} bytes to {}", content.len(), full.display()), false, Vec::new()),
+                Ok(_) => {
+                    if should_auto_open_in_editor(&full) {
+                        emit(tx, wake, UiEvent::OpenFile { path: full.clone(), beside_chat: true });
+                    }
+                    (format!("Wrote {} bytes to {}", content.len(), full.display()), false, Vec::new())
+                }
                 Err(e) => (format!("Write failed: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__edit_file" => {
+            let p = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            let old_text = args.get("old_text").and_then(|x| x.as_str()).unwrap_or("");
+            let new_text = args.get("new_text").and_then(|x| x.as_str()).unwrap_or("");
+            let replace_all = args.get("replace_all").and_then(|x| x.as_bool()).unwrap_or(false);
+            let full = resolve_path(cwd, p);
+            if old_text.is_empty() {
+                ("Edit failed: `old_text` must not be empty.".into(), true, Vec::new())
+            } else {
+                match std::fs::read_to_string(&full) {
+                    Err(e) => (format!("Edit failed reading {}: {e}", full.display()), true, Vec::new()),
+                    Ok(existing) => {
+                        let count = existing.matches(old_text).count();
+                        let updated_opt = if count > 0 {
+                            if !replace_all && count > 1 {
+                                Err(format!(
+                                    "`old_text` matched {count} locations in {}; include more surrounding context or set replace_all=true.",
+                                    full.display()
+                                ))
+                            } else if replace_all {
+                                Ok((existing.replace(old_text, new_text), count))
+                            } else {
+                                Ok((existing.replacen(old_text, new_text, 1), 1))
+                            }
+                        } else {
+                            let norm_file = existing.replace("\r\n", "\n");
+                            let norm_old = old_text.replace("\r\n", "\n");
+                            let norm_new = new_text.replace("\r\n", "\n");
+                            let n_cnt = norm_file.matches(&norm_old).count();
+                            if n_cnt == 0 {
+                                Err(format!("`old_text` not found in {}. Read the file first to verify exact text.", full.display()))
+                            } else if !replace_all && n_cnt > 1 {
+                                Err(format!("`old_text` matched {n_cnt} locations in {}; include more surrounding context.", full.display()))
+                            } else if replace_all {
+                                Ok((norm_file.replace(&norm_old, &norm_new), n_cnt))
+                            } else {
+                                Ok((norm_file.replacen(&norm_old, &norm_new, 1), 1))
+                            }
+                        };
+                        match updated_opt {
+                            Err(msg) => (msg, true, Vec::new()),
+                            Ok((updated, replaced)) => match std::fs::write(&full, &updated) {
+                                Ok(_) => {
+                                    if should_auto_open_in_editor(&full) {
+                                        emit(tx, wake, UiEvent::OpenFile { path: full.clone(), beside_chat: true });
+                                    }
+                                    (format!("Replaced {replaced} occurrence(s) in {} ({} bytes)", full.display(), updated.len()), false, Vec::new())
+                                }
+                                Err(e) => (format!("Edit write failed ({}): {e}", full.display()), true, Vec::new()),
+                            },
+                        }
+                    }
+                }
             }
         }
         "jac__list_dir" => {
@@ -2600,11 +3160,30 @@ async fn execute_tool(
             };
             #[cfg(not(windows))]
             let mut cmd = {
-                let shell = if Path::new("/bin/zsh").is_file() { "/bin/zsh" } else { "/bin/sh" };
+                let shell = if Path::new("/bin/bash").is_file() {
+                    "/bin/bash"
+                } else if Path::new("/bin/zsh").is_file() {
+                    "/bin/zsh"
+                } else {
+                    "/bin/sh"
+                };
                 let mut c = tokio::process::Command::new(shell);
-                c.args(["-lc", &cmd_str]);
+                // Non-login `-c` avoids Pop!_OS `/etc/profile.d/im-config_wayland.sh` 10-fork storm on every tool call.
+                c.args(["-c", &cmd_str]);
+                #[cfg(unix)]
+                c.process_group(0);
                 let cur_path = std::env::var("PATH").unwrap_or_default();
-                c.env("PATH", format!("/opt/homebrew/bin:/usr/local/bin:{cur_path}"));
+                let home = std::env::var("HOME").unwrap_or_default();
+                c.env("PATH", format!("{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:{cur_path}"));
+                c.env("PYGAME_HIDE_SUPPORT_PROMPT", "1");
+                if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("SDL_VIDEODRIVER").is_none() {
+                    c.env("SDL_VIDEODRIVER", "wayland");
+                }
+                if std::env::var_os("DRI_PRIME").is_none() {
+                    if let Some(prime) = detect_linux_connected_dri_prime() {
+                        c.env("DRI_PRIME", prime);
+                    }
+                }
                 c
             };
             cmd.current_dir(&dir)
@@ -2617,6 +3196,7 @@ async fn execute_tool(
                 Err(e) => (format!("Shell error: {e}"), true, Vec::new()),
                 Ok(mut child) => {
                     let child_pid = child.id();
+                    #[cfg(windows)]
                     if let Some(pid) = child_pid {
                         crate::job::assign_to_global_job(pid);
                     }
@@ -2631,26 +3211,52 @@ async fn execute_tool(
                                 .stderr(std::process::Stdio::null())
                                 .status();
                         }
-                        #[cfg(not(windows))]
-                        let _ = pid_opt;
+                        #[cfg(unix)]
+                        if let Some(pid) = pid_opt {
+                            unsafe {
+                                let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                            }
+                        }
                     };
                     let stdout_pipe = child.stdout.take();
                     let stderr_pipe = child.stderr.take();
+                    let out_acc = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+                    let err_acc = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+                    let out_acc_c = out_acc.clone();
+                    let err_acc_c = err_acc.clone();
                     let read_stdout = tokio::spawn(async move {
-                        let mut buf = Vec::new();
-                        if let Some(s) = stdout_pipe {
+                        if let Some(mut s) = stdout_pipe {
                             use tokio::io::AsyncReadExt;
-                            let _ = s.take(512 * 1024).read_to_end(&mut buf).await;
+                            let mut chunk = [0u8; 4096];
+                            while let Ok(n) = s.read(&mut chunk).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                let mut g = out_acc_c.lock();
+                                let rem = (512 * 1024usize).saturating_sub(g.len());
+                                if rem == 0 {
+                                    break;
+                                }
+                                g.extend_from_slice(&chunk[..n.min(rem)]);
+                            }
                         }
-                        buf
                     });
                     let read_stderr = tokio::spawn(async move {
-                        let mut buf = Vec::new();
-                        if let Some(s) = stderr_pipe {
+                        if let Some(mut s) = stderr_pipe {
                             use tokio::io::AsyncReadExt;
-                            let _ = s.take(512 * 1024).read_to_end(&mut buf).await;
+                            let mut chunk = [0u8; 4096];
+                            while let Ok(n) = s.read(&mut chunk).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                let mut g = err_acc_c.lock();
+                                let rem = (512 * 1024usize).saturating_sub(g.len());
+                                if rem == 0 {
+                                    break;
+                                }
+                                g.extend_from_slice(&chunk[..n.min(rem)]);
+                            }
                         }
-                        buf
                     });
                     let wait_res = tokio::select! {
                         biased;
@@ -2677,8 +3283,25 @@ async fn execute_tool(
                             (msg, true, Vec::new())
                         }
                         Ok(status) => {
-                            let stdout_bytes = read_stdout.await.unwrap_or_default();
-                            let stderr_bytes = read_stderr.await.unwrap_or_default();
+                            // Never deadlock if a detached background GUI/daemon inherited stdout/stderr:
+                            // drain up to 150 ms after shell exit, then explicitly abort reader tasks to close pipe FDs.
+                            let out_abort = read_stdout.abort_handle();
+                            let err_abort = read_stderr.abort_handle();
+                            if tokio::time::timeout(
+                                Duration::from_millis(150),
+                                async {
+                                    let _ = read_stdout.await;
+                                    let _ = read_stderr.await;
+                                },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                out_abort.abort();
+                                err_abort.abort();
+                            }
+                            let stdout_bytes = std::mem::take(&mut *out_acc.lock());
+                            let stderr_bytes = std::mem::take(&mut *err_acc.lock());
                             let mut out = String::from_utf8_lossy(&stdout_bytes).to_string();
                             let err = String::from_utf8_lossy(&stderr_bytes);
                             if !err.trim().is_empty() {
@@ -3117,6 +3740,34 @@ async fn execute_tool(
                 Err(e) => (format!("add_zone failed: {e}"), true, Vec::new()),
             }
         }
+        "jac__pcb_rules" => {
+            let scene = args.get("scene").and_then(|x| x.as_str());
+            let query = args.get("query").and_then(|x| x.as_str());
+            let priority = args.get("priority").and_then(|x| x.as_str());
+            let limit = args.get("limit").and_then(|x| x.as_u64()).unwrap_or(12) as usize;
+            let res = crate::pcb_rules::retrieve_rules(scene, query, priority, limit);
+            (serde_json::to_string_pretty(&res).unwrap_or_default(), false, Vec::new())
+        }
+        "jac__pcb_audit" => {
+            match ensure_pcb_server(http).await {
+                Ok(()) => match http
+                    .get(format!("{PCB_SERVER_URL}/api/board"))
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => match resp.json::<Value>().await {
+                        Ok(board) => {
+                            let report = crate::pcb_rules::audit_board_json(&board);
+                            (serde_json::to_string_pretty(&report).unwrap_or_default(), false, Vec::new())
+                        }
+                        Err(e) => (format!("pcb_audit parse error: {e}"), true, Vec::new()),
+                    },
+                    Err(e) => (format!("pcb_audit fetch failed: {e}"), true, Vec::new()),
+                },
+                Err(e) => (format!("pcb_audit server start failed: {e}"), true, Vec::new()),
+            }
+        }
         "jac__pcb_erc" => {
             match call_pcb_rpc(http, "run_erc", json!({})).await {
                 Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
@@ -3454,10 +4105,82 @@ fn summarize_tool_call(name: &str, args: &Value) -> String {
     }
 }
 
+fn should_auto_open_in_editor(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "py" | "rs" | "c" | "cpp" | "cc" | "cxx" | "h" | "hpp" | "cuh" | "cu"
+            | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "html" | "css"
+            | "json" | "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh"
+            | "md" | "sql" | "v" | "sv" | "vhd" | "cs" | "zig" | "go" | "lua"
+    )
+}
+
+#[cfg(not(windows))]
+fn detect_linux_connected_dri_prime() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static PRIME: OnceLock<Option<String>> = OnceLock::new();
+    PRIME
+        .get_or_init(|| {
+            let drm = Path::new("/sys/class/drm");
+            if !drm.is_dir() {
+                return None;
+            }
+            let has_connected = |card: &str| -> bool {
+                let Ok(rd) = std::fs::read_dir(drm) else {
+                    return false;
+                };
+                let prefix = format!("{card}-");
+                for ent in rd.flatten() {
+                    let name = ent.file_name();
+                    let s = name.to_string_lossy();
+                    if s.starts_with(&prefix) {
+                        if let Ok(st) = std::fs::read_to_string(ent.path().join("status")) {
+                            if st.trim() == "connected" {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            };
+            // Only override DRI_PRIME when card0 has NO connected display (e.g. Ryzen iGPU card0 + RX 7900 XTX card1).
+            if has_connected("card0") {
+                return None;
+            }
+            for idx in 1..8 {
+                let card = format!("card{idx}");
+                if has_connected(&card) {
+                    let uevent_p = drm.join(&card).join("device/uevent");
+                    if let Ok(uev) = std::fs::read_to_string(uevent_p) {
+                        for ln in uev.lines() {
+                            if let Some(slot) = ln.strip_prefix("PCI_SLOT_NAME=") {
+                                let norm: String = slot
+                                    .trim()
+                                    .chars()
+                                    .map(|ch| if ch == ':' || ch == '.' { '_' } else { ch })
+                                    .collect();
+                                if !norm.is_empty() {
+                                    return Some(format!("pci-{norm}"));
+                                }
+                            }
+                        }
+                    }
+                    return Some(idx.to_string());
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
 fn is_mutating_tool(name: &str, args: &Value) -> bool {
     match name {
         "jac__run_shell"
         | "jac__write_file"
+        | "jac__edit_file"
         | "jac__desktop_act"
         | "jac__drop_mcu_to_pcb"
         | "jac__sim_bench_to_pcb"
@@ -3724,6 +4447,11 @@ async fn run_turn(
         let mut all_tools = core_tools(&mcp_summary);
         if active_toolkits.contains("pcb") || active_toolkits.contains("all") {
             all_tools.extend(pcb_toolkit_tools());
+            if let Some(sys) = convo.first_mut().and_then(|m| m.get_mut("content")).and_then(|c| c.as_str().map(String::from)) {
+                if !sys.contains("PCB Design-Rule Knowledge Base") {
+                    convo[0]["content"] = Value::String(format!("{sys}\n\n{}", crate::pcb_rules::PCB_SYSTEM_GUARDRAIL));
+                }
+            }
         }
         if active_toolkits.contains("sim") || active_toolkits.contains("all") {
             all_tools.extend(sim_toolkit_tools());
