@@ -19,8 +19,8 @@ if ! command -v llama-server >/dev/null 2>&1; then
   echo "      Install Apple Silicon Metal engine via: brew install llama.cpp"
 fi
 
-echo "=== [2/4] Compiling jac-rs (release, Apple Silicon native CPU tuning) ==="
-RUSTFLAGS="-C target-cpu=native" cargo build --release --bin jac-rs
+echo "=== [2/4] Compiling jac-rs (release, universal Apple Silicon aarch64-apple-darwin) ==="
+cargo build --release --bin jac-rs
 
 APP_DIR="$ROOT/dist/JAC.app"
 rm -rf "$APP_DIR"
@@ -42,9 +42,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.smoothovalrock.jac</string>
   <key>CFBundleVersion</key>
-  <string>0.4.0</string>
+  <string>0.5.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.4.0</string>
+  <string>0.5.0</string>
   <key>CFBundleExecutable</key>
   <string>jac-rs</string>
   <key>CFBundlePackageType</key>
@@ -55,6 +55,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>JAC uses the microphone for local full-duplex voice conversation.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>JAC captures screenshots to inspect UI state and assist with desktop computer-use tasks.</string>
   <key>NSAccessibilityUsageDescription</key>
