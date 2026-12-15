@@ -1,7 +1,7 @@
 use crate::types::{PanelId, ToolDecl, VoiceStatus};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -14,23 +14,55 @@ pub struct VoiceRuntime {
 }
 
 impl VoiceRuntime {
-    /// Locate the local `plato-duplex` Python venv and `jac_voice_bridge.py` script.
+    /// Locate the local `plato-duplex` Python venv and `jac_voice_bridge.py` script
+    /// across Windows (`~/.jac/voice/venv/Scripts/python.exe`) and Linux/macOS (`bin/python`).
     pub fn resolve_paths() -> Result<(PathBuf, PathBuf)> {
         let home = dirs::home_dir().ok_or_else(|| anyhow!("Could not resolve home directory"))?;
-        let py = home.join("venvs/plato-duplex/bin/python");
-        let bridge = home.join("Projects/plato-duplex/scripts/jac_voice_bridge.py");
-        if !py.is_file() {
-            return Err(anyhow!(
-                "Plato voice venv missing at {}",
-                py.display()
-            ));
-        }
-        if !bridge.is_file() {
-            return Err(anyhow!(
-                "Plato voice bridge missing at {}",
-                bridge.display()
-            ));
-        }
+
+        let py_candidates: Vec<PathBuf> = {
+            let mut v = Vec::new();
+            if let Ok(env_py) = std::env::var("JAC_VOICE_PYTHON") {
+                if !env_py.trim().is_empty() {
+                    v.push(PathBuf::from(env_py.trim()));
+                }
+            }
+            v.push(home.join(".jac/voice/venv/Scripts/python.exe"));
+            v.push(home.join(".jac/voice/venv/bin/python"));
+            v.push(home.join("venvs/plato-duplex/Scripts/python.exe"));
+            v.push(home.join("venvs/plato-duplex/bin/python"));
+            v
+        };
+
+        let bridge_candidates: Vec<PathBuf> = {
+            let mut v = Vec::new();
+            if let Ok(env_br) = std::env::var("JAC_VOICE_BRIDGE") {
+                if !env_br.trim().is_empty() {
+                    v.push(PathBuf::from(env_br.trim()));
+                }
+            }
+            v.push(home.join(".jac/voice/plato-duplex/scripts/jac_voice_bridge.py"));
+            v.push(home.join("Projects/plato-duplex/scripts/jac_voice_bridge.py"));
+            v
+        };
+
+        let py = py_candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+            if cfg!(windows) {
+                anyhow!(
+                    "Plato full-duplex voice runtime not installed yet. Run in PowerShell: irm https://raw.githubusercontent.com/Clifford-Swartz/plato-duplex/main/install_windows.ps1 | iex"
+                )
+            } else {
+                anyhow!(
+                    "Plato voice venv missing (checked ~/.jac/voice/venv and ~/venvs/plato-duplex). See https://github.com/Clifford-Swartz/plato-duplex"
+                )
+            }
+        })?;
+
+        let bridge = bridge_candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+            anyhow!(
+                "Plato voice bridge missing (checked ~/.jac/voice/plato-duplex/scripts/jac_voice_bridge.py). See https://github.com/Clifford-Swartz/plato-duplex"
+            )
+        })?;
+
         Ok((py, bridge))
     }
 
@@ -45,7 +77,13 @@ impl VoiceRuntime {
         cmd.arg(&bridge)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
 
         let mut child = cmd
             .spawn()
@@ -58,6 +96,25 @@ impl VoiceRuntime {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("Failed to capture voice bridge stdout"))?;
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let log_path = dirs::home_dir().map(|h| {
+                    let d = h.join(".jac").join("voice");
+                    let _ = std::fs::create_dir_all(&d);
+                    d.join("voice_bridge.log")
+                });
+                let mut log_file = log_path.and_then(|p| std::fs::File::create(p).ok());
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(ref mut f) = log_file {
+                        let _ = writeln!(f, "{line}");
+                        let _ = f.flush();
+                    }
+                    #[cfg(not(windows))]
+                    eprintln!("{line}");
+                }
+            });
+        }
 
         let panel_labels: Vec<&str> = open_panels.iter().map(|p| p.label()).collect();
         let tools_json: Vec<Value> = tools
