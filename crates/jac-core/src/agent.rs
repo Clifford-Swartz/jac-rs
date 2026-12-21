@@ -5838,6 +5838,7 @@ async fn stream_openai_compat(
             effort,
             supported_levels,
         } => {
+            body["temperature"] = json!(0.6);
             if let Some(level) = crate::strata::resolve_llama_reasoning_effort(*effort, supported_levels) {
                 body["reasoning_effort"] = Value::String(level.clone());
                 body["chat_template_kwargs"] = json!({ "reasoning_effort": level });
