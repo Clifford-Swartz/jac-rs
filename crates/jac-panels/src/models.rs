@@ -243,10 +243,18 @@ impl ModelsPanel {
                                     ui.add_space(8.0);
                                     let (runtime_lbl, has_adlx) = {
                                         let cfg_r = ctx.cfg.read();
-                                        let is_gguf = cfg_r.is_gguf_model(&cfg_r.active_model_id());
+                                        let active_id = cfg_r.active_model_id();
+                                        let is_gguf = cfg_r.is_gguf_model(&active_id);
                                         let adlx_ok = !cfg_r.gpu_tune_exe.trim().is_empty()
                                             && std::path::Path::new(cfg_r.gpu_tune_exe.trim()).is_file();
-                                        (if is_gguf { "Local" } else { "Strata" }, adlx_ok)
+                                        let lbl = if active_id.to_lowercase().contains("glimmer") {
+                                            "W4A8 + DFlash-2"
+                                        } else if is_gguf {
+                                            "Local"
+                                        } else {
+                                            "Strata"
+                                        };
+                                        (lbl, adlx_ok)
                                     };
                                     let (s_txt, s_col) = if ctx.strata_loaded {
                                         if let Some(tps) = ctx.strata_tok_s {

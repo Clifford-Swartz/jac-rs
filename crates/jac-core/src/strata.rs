@@ -784,15 +784,36 @@ pub struct StrataHttpSpec {
 
 fn friendly_strata_http_label(model_name: &str, stem: &str) -> (String, u8) {
     let low = format!("{model_name} {stem}").to_lowercase();
+    if low.contains("glimmer") {
+        if low.contains("plato-v2-heretic") || low.contains("plato_v2_heretic") {
+            return ("Muse Glimmer 1.5 30B · Plato v2 Heretic (Uncensored + W4A8 + DFlash-2 + Vision)".into(), 0);
+        }
+        if low.contains("plato-v2-fast") || low.contains("plato_v2_fast") {
+            return ("Muse Glimmer 1.5 30B · Plato v2 Fast (W4A8 + DFlash-2 + Vision)".into(), 1);
+        }
+        if low.contains("plato-v2-balanced") || low.contains("plato_v2_balanced") {
+            return ("Muse Glimmer 1.5 30B · Plato v2 Balanced (10/10 Algos + DFlash-2 + Vision)".into(), 1);
+        }
+        if low.contains("heretic") {
+            return ("Muse Glimmer 1.5 30B · Stock Heretic INT4 (W4A8 + DFlash-2 + Vision)".into(), 2);
+        }
+        if low.contains("clean") || low.contains("stock") {
+            return ("Muse Glimmer 1.5 30B · Clean Stock INT4 (W4A8 + DFlash-2 + Vision)".into(), 2);
+        }
+        return ("Muse Glimmer 1.5 30B · W4A8 + DFlash-2".into(), 2);
+    }
     if low.contains("qwen4") {
+        if low.contains("plato-v5-hip") || low.contains("plato_v5_hip") {
+            return ("Qwen4 35B-A3B · Plato v5 HIP (ROCm 7.14)".into(), 3);
+        }
         if low.contains("swift-plato-v4-hip") || low.contains("swift_plato_v4_hip") {
-            return ("Qwen4 35B-A3B · Swift-Plato v4 HIP (ROCm 7.14)".into(), 0);
+            return ("Qwen4 35B-A3B · Swift-Plato v4 HIP (ROCm 7.14)".into(), 3);
         }
         if low.contains("swift-hip") || low.contains("swift_hip") {
-            return ("Qwen4 35B-A3B · Swift HIP (ROCm 7.14)".into(), 1);
+            return ("Qwen4 35B-A3B · Swift HIP (ROCm 7.14)".into(), 4);
         }
         if low.contains("plato-v4-hip") || low.contains("plato_v4_hip") {
-            return ("Qwen4 35B-A3B · Plato v4 HIP (ROCm 7.14)".into(), 2);
+            return ("Qwen4 35B-A3B · Plato v4 HIP (ROCm 7.14)".into(), 4);
         }
         if low.contains("plato-v4-heretic") || low.contains("plato_v4_heretic") {
             return ("Qwen4 35B-A3B · Plato v4 Heretic".into(), 1);
@@ -830,6 +851,10 @@ pub fn discover_strata_http_configs(cfg: &JacConfig) -> Vec<StrataHttpSpec> {
     }
     #[cfg(not(windows))]
     {
+        let glimmer_dir = std::path::PathBuf::from("/vault/models/muse-glimmer-1.5");
+        if glimmer_dir.is_dir() && !dirs.iter().any(|d| d == &glimmer_dir) {
+            dirs.push(glimmer_dir);
+        }
         if let Some(home) = dirs::home_dir() {
             let hip_dir = home.join("qwen4_fast_hip");
             if hip_dir.is_dir() && !dirs.iter().any(|d| d == &hip_dir) {
@@ -873,22 +898,45 @@ pub fn discover_strata_http_configs(cfg: &JacConfig) -> Vec<StrataHttpSpec> {
                 .unwrap_or(fname.trim_end_matches(".json"))
                 .to_string();
             let port = v.get("port").and_then(|x| x.as_u64()).unwrap_or(18881) as u16;
-            // Find native GGUF size if listed in args
+            // Find native GGUF size if listed in `model_path` or `args` (`--native`)
             let mut size_bytes: u64 = 0;
-            if let Some(args) = v.get("args").and_then(|x| x.as_array()) {
-                for w in args.windows(2) {
-                    if w[0].as_str() == Some("--native") {
-                        if let Some(np) = w[1].as_str() {
-                            if !Path::new(np).is_file() {
-                                size_bytes = u64::MAX; // mark broken config
-                            } else {
-                                size_bytes = std::fs::metadata(np).map(|m| m.len()).unwrap_or(0);
+            if let Some(mp) = v.get("model_path").and_then(|x| x.as_str()) {
+                if !Path::new(mp).is_file() {
+                    size_bytes = u64::MAX; // mark broken config
+                } else {
+                    size_bytes = std::fs::metadata(mp).map(|m| m.len()).unwrap_or(0);
+                }
+            }
+            if size_bytes == 0 {
+                if let Some(args) = v.get("args").and_then(|x| x.as_array()) {
+                    for w in args.windows(2) {
+                        if matches!(w[0].as_str(), Some("--native" | "--q4iq" | "--pack" | "--model" | "-m")) {
+                            if let Some(np) = w[1].as_str() {
+                                if !Path::new(np).is_file() {
+                                    size_bytes = u64::MAX; // mark broken config
+                                } else {
+                                    size_bytes = std::fs::metadata(np).map(|m| m.len()).unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    // Also check standalone .q4iq / .gguf / .strata positional or flag values
+                    if size_bytes == 0 {
+                        for a in args.iter().filter_map(|x| x.as_str()) {
+                            let al = a.to_ascii_lowercase();
+                            if al.ends_with(".q4iq") || al.ends_with(".gguf") || al.ends_with(".strata") {
+                                if !Path::new(a).is_file() {
+                                    size_bytes = u64::MAX;
+                                    break;
+                                } else {
+                                    size_bytes = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
+                                }
                             }
                         }
                     }
                 }
             }
-            if size_bytes == u64::MAX {
+            if size_bytes == u64::MAX || size_bytes == 0 {
                 continue;
             }
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&model_name);
@@ -1023,10 +1071,20 @@ pub fn resolve_llama_reasoning_effort(
     effort: EffortMode,
     supported_levels: Option<&[String]>,
 ) -> Option<String> {
+    let is_harmony_4gear = supported_levels.is_some_and(|levels| {
+        levels.iter().any(|l| l.eq_ignore_ascii_case("medium"))
+            && levels.iter().any(|l| l.eq_ignore_ascii_case("xhigh"))
+            && !levels.iter().any(|l| l.eq_ignore_ascii_case("none") || l.eq_ignore_ascii_case("off"))
+    });
     if matches!(effort, EffortMode::Auto) {
         if let Some(levels) = supported_levels {
             if let Some(matched) = levels.iter().find(|l| l.eq_ignore_ascii_case("auto")) {
                 return Some(matched.clone());
+            }
+            if is_harmony_4gear {
+                if let Some(med) = levels.iter().find(|l| l.eq_ignore_ascii_case("medium")) {
+                    return Some(med.clone());
+                }
             }
         }
         return None;
@@ -1035,6 +1093,13 @@ pub fn resolve_llama_reasoning_effort(
         return None;
     }
     if matches!(effort, EffortMode::None) {
+        if is_harmony_4gear {
+            if let Some(levels) = supported_levels {
+                if let Some(low) = levels.iter().find(|l| l.eq_ignore_ascii_case("low")) {
+                    return Some(low.clone());
+                }
+            }
+        }
         return Some("none".to_string());
     }
     let preferred: &[&str] = match effort {
@@ -1114,15 +1179,31 @@ pub fn discover_local_gguf_models(cfg: &JacConfig) -> Vec<LocalGgufSpec> {
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    // Deduplicate raw .gguf files already wrapped by a curated strata-*.json sidecar launcher
+    for spec in discover_strata_http_configs(cfg) {
+        if let Ok(raw) = std::fs::read_to_string(&spec.config_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(mp) = v.get("model_path").and_then(|x| x.as_str()) {
+                    seen.insert(normalize_path_key(mp));
+                    if let Ok(canon) = std::fs::canonicalize(mp) {
+                        seen.insert(normalize_path_key(&canon.to_string_lossy()));
+                    }
+                }
+            }
+        }
+    }
     for root in roots {
         if !root.is_dir() {
             continue;
         }
         for ent in walkdir::WalkDir::new(&root).max_depth(4).into_iter().flatten() {
-            if !ent.file_type().is_file() {
+            if !ent.file_type().is_file() && !ent.path_is_symlink() {
                 continue;
             }
             let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
             if !p
                 .extension()
                 .and_then(|s| s.to_str())
@@ -1132,7 +1213,13 @@ pub fn discover_local_gguf_models(cfg: &JacConfig) -> Vec<LocalGgufSpec> {
             }
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let lower = fname.to_lowercase();
-            if lower.contains("mmproj") || lower.starts_with("trunk40-") {
+            if lower.contains("mmproj")
+                || lower.starts_with("trunk40-")
+                || lower.starts_with("dflash-")
+                || lower.starts_with("dflash2-")
+                || lower.starts_with("dspark-")
+                || lower.starts_with("mtp-")
+            {
                 continue;
             }
             // Skip secondary shards of split GGUFs (only show shard 00001)
@@ -1147,11 +1234,21 @@ pub fn discover_local_gguf_models(cfg: &JacConfig) -> Vec<LocalGgufSpec> {
                 }
             }
             let key = normalize_path_key(&p.to_string_lossy());
-            if !seen.insert(key) {
+            let canon_key = std::fs::canonicalize(p)
+                .ok()
+                .map(|c| normalize_path_key(&c.to_string_lossy()));
+            if seen.contains(&key) || canon_key.as_ref().is_some_and(|ck| seen.contains(ck)) {
                 continue;
             }
+            seen.insert(key);
+            if let Some(ck) = canon_key {
+                seen.insert(ck);
+            }
             // Compute total size across shards if split
-            let mut size_bytes = ent.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut size_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if size_bytes < 1_000_000 {
+                continue;
+            }
             if let Some(pos) = lower.find("-00001-of-") {
                 let prefix = &lower[..pos];
                 if let Some(parent) = p.parent() {
@@ -1268,26 +1365,40 @@ impl StrataHttpRuntime {
             .unwrap_or("qwen4-35b-a3b")
             .to_string();
 
-        // Native Linux/Unix qwen4_fast_hip launcher script support (e.g. start_plato_v4_hip_linux.sh)
-        if v.get("backend").and_then(|x| x.as_str()) == Some("qwen4_fast_hip") {
+        // Native Linux/Unix custom HIP launcher script support (`qwen4_fast_hip` AND `llama_server_hip` W4A8/DFlash-2/ViT-G14)
+        let backend_str = v.get("backend").and_then(|x| x.as_str()).unwrap_or("");
+        if backend_str == "qwen4_fast_hip" || backend_str == "llama_server_hip" {
+            let is_llama_hip = backend_str == "llama_server_hip"
+                || v.get("is_gguf").and_then(|x| x.as_bool()).unwrap_or(false);
+            let fallback_vision = v.get("supports_vision").and_then(|x| x.as_bool()).unwrap_or(false);
             let keep_warm = v.get("keep_warm").and_then(|x| x.as_bool()).unwrap_or(false);
             // Instant 0.00s attach if a warm standby server is already live on :port!
-            if probe_strata_http_ready(port) {
+            let already_ready = if is_llama_hip {
+                probe_llama_server_ready(port)
+            } else {
+                probe_strata_http_ready(port)
+            };
+            if already_ready {
+                let (levels, vision) = if is_llama_hip {
+                    probe_llama_props(port, fallback_vision)
+                } else {
+                    (None, fallback_vision)
+                };
                 return Ok(Self {
                     proc: None,
                     config_path: config_path.to_path_buf(),
                     model_name,
                     port,
-                    is_gguf: false,
-                    supports_vision: false,
-                    reasoning_effort_levels: None,
+                    is_gguf: is_llama_hip,
+                    supports_vision: vision,
+                    reasoning_effort_levels: levels,
                     last_used: Instant::now(),
                 });
             }
             let exe = v
                 .get("exe")
                 .and_then(|x| x.as_str())
-                .ok_or_else(|| anyhow!("qwen4_fast_hip config missing `exe`"))?;
+                .ok_or_else(|| anyhow!("{backend_str} config missing `exe`"))?;
             let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("hybrid");
             let mut cmd = Command::new("bash");
             cmd.arg(exe)
@@ -1308,12 +1419,13 @@ impl StrataHttpRuntime {
             }
             let mut proc = cmd
                 .spawn()
-                .with_context(|| format!("Spawning qwen4_fast_hip launcher {exe}"))?;
+                .with_context(|| format!("Spawning {backend_str} launcher {exe}"))?;
             if !keep_warm {
                 crate::job::assign_to_global_job(proc.id());
             }
+            let log_name = if is_llama_hip { "glimmer-w4a8-hip.log" } else { "qwen4-fast-hip.log" };
             let (stderr_ring, stderr_log) = match proc.stderr.take() {
-                Some(se) => spawn_stderr_collector(se, "qwen4-fast-hip.log"),
+                Some(se) => spawn_stderr_collector(se, log_name),
                 None => (Arc::new(SyncMutex::new(VecDeque::new())), None),
             };
             let mut rt = Self {
@@ -1321,18 +1433,18 @@ impl StrataHttpRuntime {
                 config_path: config_path.to_path_buf(),
                 model_name,
                 port,
-                is_gguf: false,
-                supports_vision: false,
+                is_gguf: is_llama_hip,
+                supports_vision: fallback_vision,
                 reasoning_effort_levels: None,
                 last_used: Instant::now(),
             };
-            let deadline = Instant::now() + Duration::from_secs(120);
+            let deadline = Instant::now() + Duration::from_secs(150);
             loop {
                 if Instant::now() >= deadline {
                     rt.shutdown();
                     let tail = stderr_tail_summary(&stderr_ring, stderr_log.as_deref());
                     return Err(anyhow!(
-                        "Timed out waiting for qwen4_fast_hip on :{port}{}{}",
+                        "Timed out waiting for {backend_str} on :{port}{}{}",
                         if tail.is_empty() { "" } else { " | " },
                         tail
                     ));
@@ -1341,16 +1453,26 @@ impl StrataHttpRuntime {
                     std::thread::sleep(Duration::from_millis(40));
                     let tail = stderr_tail_summary(&stderr_ring, stderr_log.as_deref());
                     return Err(anyhow!(
-                        "qwen4_fast_hip exited before ready on :{port} (status={:?}{}{})",
+                        "{backend_str} exited before ready on :{port} (status={:?}{}{})",
                         status.code(),
                         if tail.is_empty() { "" } else { "; " },
                         tail
                     ));
                 }
-                if probe_strata_http_ready(port) {
+                let ready = if is_llama_hip {
+                    probe_llama_server_ready(port)
+                } else {
+                    probe_strata_http_ready(port)
+                };
+                if ready {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            if is_llama_hip {
+                let (levels, vision) = probe_llama_props(port, fallback_vision);
+                rt.reasoning_effort_levels = levels;
+                rt.supports_vision = vision;
             }
             if keep_warm {
                 // Hand off ownership so closing JAC leaves the warm-standby server alive (it auto-unloads VRAM when idle)
@@ -1659,6 +1781,8 @@ impl StrataHttpRuntime {
     pub fn is_alive(&mut self) -> bool {
         if let Some(ref mut c) = self.proc {
             matches!(c.try_wait(), Ok(None))
+        } else if self.is_gguf {
+            probe_llama_server_ready(self.port)
         } else {
             probe_strata_http_ready(self.port)
         }
@@ -1766,6 +1890,12 @@ mod tests {
         let gpt_oss: Vec<String> = vec!["low".into(), "medium".into(), "high".into()];
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::Medium, Some(&gpt_oss)).as_deref(), Some("medium"));
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::Max, Some(&gpt_oss)).as_deref(), Some("high"));
+
+        let glimmer: Vec<String> = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Auto, Some(&glimmer)).as_deref(), Some("medium"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::None, Some(&glimmer)).as_deref(), Some("low"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::High, Some(&glimmer)).as_deref(), Some("high"));
+        assert_eq!(resolve_llama_reasoning_effort(EffortMode::Max, Some(&glimmer)).as_deref(), Some("xhigh"));
 
         let no_reasoning: Vec<String> = vec![];
         assert_eq!(resolve_llama_reasoning_effort(EffortMode::High, Some(&no_reasoning)), None);

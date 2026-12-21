@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.0)"
+        description: "Release tag (e.g. v0.6.0)"
         required: true
-        default: "v0.4.0"
+        default: "v0.6.0"
 
 permissions:
   contents: write
@@ -64,9 +64,37 @@ jobs:
           name: macos-arm64
           path: dist/JAC-macOS-AppleSilicon.zip
 
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux audio & display headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build jac-rs release binary
+        run: cargo build --release --bin jac-rs
+
+      - name: Package Linux tar.gz
+        run: |
+          mkdir -p dist/JAC-Linux-x86_64/assets
+          cp target/release/jac-rs dist/JAC-Linux-x86_64/jac-rs
+          chmod +x dist/JAC-Linux-x86_64/jac-rs
+          if [ -f assets/icon.png ]; then cp assets/icon.png dist/JAC-Linux-x86_64/assets/; fi
+          tar -C dist -czf dist/JAC-Linux-x86_64.tar.gz JAC-Linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/JAC-Linux-x86_64.tar.gz
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -84,19 +112,23 @@ jobs:
           name: JAC ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           body: |
-            ## Pre-Built Desktop Downloads
+            ## Pre-Built Desktop Downloads (`JAC ${{ inputs.tag || github.ref_name }}`)
 
             ### Windows (x64)
-            - Download **`JAC-Windows-x64.exe`** (standalone) or **`JAC-Windows-x64.zip`** (includes app icon).
+            - Download **`JAC-Windows-x64.exe`** (single-file executable) or **`JAC-Windows-x64.zip`** (includes app icon).
             - On first launch, if Windows SmartScreen prompts, click **More info** → **Run anyway** (binary is unsigned).
 
             ### macOS (Apple Silicon — M1/M2/M3/M4)
             - Download **`JAC-macOS-AppleSilicon.zip`**, unzip, and drag **`JAC.app`** into `/Applications`.
-            - Since the app is ad-hoc signed (not Apple-notarized), clear the quarantine flag once before first launch:
+            - Clear the Gatekeeper quarantine flag once before first launch:
               ```bash
               xattr -cr /Applications/JAC.app
               ```
+
+            ### Linux (x86_64 — Wayland / X11)
+            - Download **`JAC-Linux-x86_64.tar.gz`**, extract, and run `./JAC-Linux-x86_64/jac-rs` (links only `glibc` and `libasound.so.2`; Vulkan/wgpu accelerated).
           files: |
             release-assets/JAC-Windows-x64.exe
             release-assets/JAC-Windows-x64.zip
             release-assets/JAC-macOS-AppleSilicon.zip
+            release-assets/JAC-Linux-x86_64.tar.gz

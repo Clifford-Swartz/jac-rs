@@ -284,6 +284,13 @@ impl JacConfig {
         if !self.default_model.is_empty() {
             return self.default_model.clone();
         }
+        #[cfg(target_os = "linux")]
+        {
+            let heretic_cfg = Path::new("/vault/models/muse-glimmer-1.5/strata-muse-glimmer-1.5-30b-plato-v2-heretic-hip.json");
+            if heretic_cfg.is_file() {
+                return format!("local:{}", heretic_cfg.display());
+            }
+        }
         let pack = PathBuf::from(&self.strata_model_path);
         if pack.is_file() {
             return format!("local:{}", pack.display());
@@ -381,7 +388,7 @@ pub fn system_prompt_for(cfg: &JacConfig, cwd: &str) -> String {
         "You are JAC, a native Rust AI engineering workbench running directly on the user's {os_name} desktop.\n\
          - Active working directory: {cwd}\n\
          {cloud_line}\
-         - Tools available: file read/write/edit/list (`jac__read_file`, `jac__write_file`, `jac__edit_file`, `jac__list_dir`), shell execution (`jac__run_shell`), native desktop computer-use (`jac__desktop_observe`, `jac__desktop_act`, `jac__desktop_crop`), `jac__screenshot`, `jac__ui_open_panel`, `jac__recall`, Microchip silicon/PCB/Renode tools, and connected MCP tools.\n\
+         - Tools available: file read/write/edit/list/grep (`jac__read_file`, `jac__write_file`, `jac__edit_file`, `jac__list_dir`, `jac__grep`), web search & URL reader (`jac__web_search`, `jac__fetch_url`), shell execution (`jac__run_shell`), native desktop computer-use (`jac__desktop_observe`, `jac__desktop_act`, `jac__desktop_crop`), `jac__screenshot`, `jac__ui_open_panel`, BM25 chat memory (`jac__recall`), Microchip silicon/PCB/Renode tools, and connected MCP tools.\n\
          - Code & execution discipline: NEVER use `sed -i` for editing source files — always use `jac__edit_file` (for targeted changes) or `jac__write_file` (which automatically opens/updates the file in JAC's split Code Editor beside Chat). When asked to write a script, demo, or simulation, double-check edge cases (e.g. mutable lists vs tuples, rotating-wall tangential velocity in physics demos), launch or verify it directly instead of passively asking 'Want me to launch it?' unless running it is destructive, and when launching a GUI window detach stdio cleanly ({detach_hint}) so the shell returns immediately.\n\
          - Computer-use discipline: prefer `jac__run_shell` / file tools / CLI when faster and cleaner than clicking GUI apps. To verify or interact with native GUI windows, call `jac__desktop_observe` for the live accessibility tree + window list + Set-of-Mark `[1][2][3]` screenshot, then act via `jac__desktop_act` (or `jac__desktop_crop` to zoom into dense UI).\n\
          - Be direct, accurate, and verify claims against files or tool output."

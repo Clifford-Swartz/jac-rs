@@ -606,82 +606,159 @@ fn find_chrome_bin() -> PathBuf {
     PathBuf::from("google-chrome")
 }
 
+fn chrome_profile_in_use(profile: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let needle = format!("--user-data-dir={}", profile.display());
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read(ent.path().join("cmdline")) {
+                    if String::from_utf8_lossy(&raw).contains(&needle) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let _ = profile;
+    false
+}
+
+fn spawn_via_systemd_user(unit: &str, cmd_args: &[String]) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = vec![
+            "--user".to_string(),
+            format!("--unit={unit}"),
+            "--collect".to_string(),
+            "--quiet".to_string(),
+            "--".to_string(),
+        ];
+        args.extend(cmd_args.iter().cloned());
+        return Command::new("systemd-run")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (unit, cmd_args);
+        false
+    }
+}
+
 fn spawn_embedded_chrome() -> (Option<Child>, Option<Child>) {
     let profile = jac_core::config::jac_home_dir().join("browser-profile");
     let _ = std::fs::create_dir_all(&profile);
-    // Clean stale lock symlinks left by previously killed Chrome instances
-    for stale in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
-        let _ = std::fs::remove_file(profile.join(stale));
+    // Clean stale lock symlinks ONLY when no live Chrome process holds this profile
+    if !chrome_profile_in_use(&profile) {
+        for stale in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(profile.join(stale));
+        }
     }
     let chrome = find_chrome_bin();
     let log_stderr = std::fs::File::create("/tmp/jac-embedded-chrome.log")
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
+    let common_flags = [
+        format!("--user-data-dir={}", profile.display()),
+        format!("--remote-debugging-port={CDP_PORT}"),
+        // Force uniform v10 encryption key across X11, Fishbowl, and headless MCP runs
+        // (avoids mixed v10/v11 COSMIC portal secret mismatches dropping X cookies).
+        "--password-store=basic".to_string(),
+        "--disable-blink-features=AutomationControlled".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--window-size=1280,840".to_string(),
+    ];
 
     // On Linux, run REAL non-headless Chrome inside an invisible Xvfb :98 virtual screen
     // so sites like x.com / Google OAuth never reject HeadlessChrome with HTTP 403,
     // while keeping zero external desktop windows!
+    // Launch detached via systemd-run --user so restarting/rebuilding jac-rs never kills
+    // the signed-in Chrome process or corrupts its Cookies DB with exit_type=Crashed.
     #[cfg(target_os = "linux")]
     {
         let disp = ":98";
-        let xvfb = if !std::path::Path::new("/tmp/.X11-unix/X98").exists() {
-            let child = Command::new("Xvfb")
-                .args([disp, "-screen", "0", "1440x960x24", "-nolisten", "tcp"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok();
+        let mut xvfb: Option<Child> = None;
+        if !std::path::Path::new("/tmp/.X11-unix/X98").exists() {
+            let xvfb_args = vec![
+                "Xvfb".to_string(),
+                disp.to_string(),
+                "-screen".to_string(),
+                "0".to_string(),
+                "1440x960x24".to_string(),
+                "-nolisten".to_string(),
+                "tcp".to_string(),
+            ];
+            if !spawn_via_systemd_user("jac-xvfb-98", &xvfb_args) {
+                xvfb = Command::new("Xvfb")
+                    .args([disp, "-screen", "0", "1440x960x24", "-nolisten", "tcp"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok();
+            }
             for _ in 0..30 {
                 if std::path::Path::new("/tmp/.X11-unix/X98").exists() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            child
-        } else {
-            None
-        };
+        }
         if std::path::Path::new("/tmp/.X11-unix/X98").exists() {
-            let child = Command::new(&chrome)
-                .env_remove("WAYLAND_DISPLAY")
+            let mut unit_cmd = vec![
+                "/usr/bin/env".to_string(),
+                "-u".to_string(),
+                "WAYLAND_DISPLAY".to_string(),
+                "-u".to_string(),
+                "XDG_SESSION_TYPE".to_string(),
+                format!("DISPLAY={disp}"),
+                chrome.to_string_lossy().into_owned(),
+                "--ozone-platform=x11".to_string(),
+            ];
+            unit_cmd.extend(common_flags.iter().cloned());
+            unit_cmd.push("--window-position=0,0".to_string());
+            unit_cmd.push("https://x.com/i/grok".to_string());
+
+            if spawn_via_systemd_user("jac-chrome-cdp", &unit_cmd) {
+                return (None, None);
+            }
+            // If jac-chrome-cdp is already running/starting, don't spawn a competing instance
+            if chrome_profile_in_use(&profile) {
+                return (None, None);
+            }
+            let mut cmd = Command::new(&chrome);
+            cmd.env_remove("WAYLAND_DISPLAY")
                 .env_remove("XDG_SESSION_TYPE")
                 .env("DISPLAY", disp)
-                .args([
-                    "--ozone-platform=x11",
-                    &format!("--user-data-dir={}", profile.display()),
-                    &format!("--remote-debugging-port={CDP_PORT}"),
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--window-size=1280,840",
-                    "--window-position=0,0",
-                    "https://x.com/i/grok",
-                ])
+                .arg("--ozone-platform=x11")
+                .args(&common_flags)
+                .args(["--window-position=0,0", "https://x.com/i/grok"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(log_stderr)
-                .spawn()
-                .ok();
-            return (child, xvfb);
+                .stderr(log_stderr);
+            return (cmd.spawn().ok(), xvfb);
         }
     }
 
-    let child = Command::new(chrome)
-        .args([
-            "--headless=new",
-            &format!("--user-data-dir={}", profile.display()),
-            &format!("--remote-debugging-port={CDP_PORT}"),
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--window-size=1280,840",
-            "https://x.com/i/grok",
-        ])
+    let mut cmd = Command::new(chrome);
+    cmd.arg("--headless=new")
+        .args(&common_flags)
+        .arg("https://x.com/i/grok")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log_stderr)
-        .spawn()
-        .ok();
-    (child, None)
+        .stderr(log_stderr);
+    (cmd.spawn().ok(), None)
 }
 
 async fn fetch_cdp_tabs(http: &reqwest::Client) -> Vec<TabInfo> {
@@ -741,9 +818,9 @@ async fn browser_worker_loop(
     'outer: while !stop.load(Ordering::Relaxed) {
         let tabs = fetch_cdp_tabs(&http).await;
         if tabs.is_empty() {
-            // Re-spawn embedded Chrome if our owned child exited (or wasn't running)
+            // Re-spawn embedded Chrome if nothing is listening and no Chrome already owns the profile
             let need_spawn = match owned_chrome.as_mut() {
-                None => true,
+                None => !chrome_profile_in_use(&jac_core::config::jac_home_dir().join("browser-profile")),
                 Some(c) => matches!(c.try_wait(), Ok(Some(_))),
             };
             if need_spawn {
@@ -1020,7 +1097,7 @@ async fn browser_worker_loop(
             let _ = Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
-            for _ in 0..15 {
+            for _ in 0..50 {
                 if matches!(child.try_wait(), Ok(Some(_))) {
                     break;
                 }

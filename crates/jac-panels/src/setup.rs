@@ -110,13 +110,15 @@ impl SetupPanel {
 
         let mut trigger_recheck = false;
 
+        let panel_avail_w = (ui.available_width() - 48.0).clamp(260.0, 1060.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Frame::NONE
                     .inner_margin(Margin::symmetric(24, 22))
                     .show(ui, |ui| {
-                        ui.set_max_width(1060.0);
+                        ui.set_width(panel_avail_w);
+                        ui.set_max_width(panel_avail_w);
 
                         // ── Header ──────────────────────────────────────────────────
                         ui.horizontal_wrapped(|ui| {
@@ -212,9 +214,9 @@ impl SetupPanel {
                         ui.add_space(20.0);
 
                         // ── Responsive Readiness Card Grid ──────────────────────────
-                        let avail_w = ui.available_width().max(260.0);
+                        let avail_w = panel_avail_w;
                         let gap = 14.0f32;
-                        let cols = ((avail_w + gap) / 305.0).floor().clamp(1.0, 3.0) as usize;
+                        let cols = ((avail_w + gap) / 315.0).floor().clamp(1.0, 3.0) as usize;
                         let card_w =
                             ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(240.0);
 
@@ -250,7 +252,10 @@ impl SetupPanel {
                                         CheckStatus::Missing => (pal.dim, pal.border),
                                     };
 
-                                    ui.allocate_ui(Vec2::new(card_w, 0.0), |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(card_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
                                         egui::Frame::NONE
                                             .fill(pal.surface)
                                             .stroke(Stroke::new(
@@ -260,8 +265,9 @@ impl SetupPanel {
                                             .corner_radius(CornerRadius::same(12))
                                             .inner_margin(Margin::symmetric(15, 13))
                                             .show(ui, |ui| {
-                                                ui.set_min_width(card_w - 30.0);
-                                                ui.set_min_height(152.0);
+                                                let inner_card_w = (card_w - 30.0).max(200.0);
+                                                ui.set_width(inner_card_w);
+                                                ui.set_max_width(inner_card_w);
 
                                                 // Top: component name + status badge
                                                 ui.horizontal(|ui| {
@@ -303,7 +309,8 @@ impl SetupPanel {
 
                                                 ui.add_space(8.0);
                                                 ui.horizontal(|ui| {
-                                                    let short = truncate_middle(&comp.detail, 34);
+                                                    let max_detail_chars = ((inner_card_w - 64.0) / 6.6).clamp(18.0, 46.0) as usize;
+                                                    let short = truncate_middle(&comp.detail, max_detail_chars);
                                                     ui.label(
                                                         RichText::new(short)
                                                             .monospace()
@@ -524,6 +531,20 @@ fn jac_repo_server_dir() -> Option<PathBuf> {
 // ── Individual Real-Disk Readiness Checks ───────────────────────────────────
 
 fn check_strata_engine(cfg: &JacConfig) -> ComponentCheck {
+    #[cfg(target_os = "linux")]
+    {
+        let rocm_llama = Path::new("/vault/build/llama.cpp-glimmer15/build-rocm714/bin/llama-server");
+        if rocm_llama.is_file() {
+            return ComponentCheck {
+                name: "ROCm W4A8 Engine",
+                feature: "Local Runtime",
+                desc: "Bare-metal RDNA3 (gfx1100) llama-server with W4A8 NT+U8 + fused DFlash-2.",
+                status: CheckStatus::Ready,
+                detail: rocm_llama.display().to_string(),
+                size_hint: format_bytes_gb(rocm_llama),
+            };
+        }
+    }
     let engine = PathBuf::from(cfg.strata_engine_path.trim());
     let tok_dir = if !cfg.strata_tokenizer_dir.trim().is_empty() {
         PathBuf::from(cfg.strata_tokenizer_dir.trim())
@@ -615,6 +636,7 @@ fn check_llama_server(cfg: &JacConfig) -> ComponentCheck {
         "llama-server"
     };
     let bin = [
+        PathBuf::from("/vault/build/llama.cpp-glimmer15/build-rocm714/bin").join(bin_name),
         jac_home_dir().join("bin").join(bin_name),
         PathBuf::from("/opt/homebrew/bin").join(bin_name),
         PathBuf::from("/usr/local/bin").join(bin_name),
@@ -674,6 +696,26 @@ fn check_llama_server(cfg: &JacConfig) -> ComponentCheck {
 }
 
 fn check_inkling_sq15(cfg: &JacConfig) -> ComponentCheck {
+    #[cfg(target_os = "linux")]
+    {
+        let glimmer_pack = Path::new("/vault/models/muse-glimmer-1.5/gguf/Muse-Glimmer-1.5-30B-Plato-v2-Heretic-INT4-Q4_K.gguf");
+        let dflash_v3 = Path::new("/vault/models/muse-glimmer-1.5/gguf/dflash-Muse-Glimmer-1.5-30B-Plato-v3-Q4_K.gguf");
+        if glimmer_pack.is_file() {
+            let detail = if dflash_v3.is_file() {
+                "Plato-v2-Heretic + Plato-v3 DFlash-2 (NVMe hot)".to_string()
+            } else {
+                glimmer_pack.display().to_string()
+            };
+            return ComponentCheck {
+                name: "Glimmer-1.5 Plato v2",
+                feature: "Local LLM",
+                desc: "30B Native-INT4 trunk + Plato-v3 STE-KL DFlash-2 speculative drafter.",
+                status: CheckStatus::Ready,
+                detail,
+                size_hint: format_bytes_gb(glimmer_pack),
+            };
+        }
+    }
     let pack = PathBuf::from(cfg.strata_model_path.trim());
     let (status, detail, size_hint) = if pack.is_file() {
         (
@@ -721,6 +763,20 @@ fn check_inkling_sq15(cfg: &JacConfig) -> ComponentCheck {
 }
 
 fn check_inkling_vision(cfg: &JacConfig) -> ComponentCheck {
+    #[cfg(target_os = "linux")]
+    {
+        let mmproj = Path::new("/vault/models/muse-glimmer-1.5/gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf");
+        if mmproj.is_file() {
+            return ComponentCheck {
+                name: "ViT-G/14 Vision",
+                feature: "Multimodal",
+                desc: "ViT-G/14 perception projector for screenshot, datasheet, and OCR vision.",
+                status: CheckStatus::Ready,
+                detail: mmproj.display().to_string(),
+                size_hint: format_bytes_gb(mmproj),
+            };
+        }
+    }
     let vision = if !cfg.strata_vision_path.trim().is_empty() {
         PathBuf::from(cfg.strata_vision_path.trim())
     } else {
@@ -755,6 +811,28 @@ fn check_inkling_vision(cfg: &JacConfig) -> ComponentCheck {
 }
 
 fn check_adlx_gpu_tune(cfg: &JacConfig) -> ComponentCheck {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(rd) = std::fs::read_dir("/sys/class/drm") {
+            for ent in rd.flatten() {
+                let tot_p = ent.path().join("device").join("mem_info_vram_total");
+                if let Ok(raw) = std::fs::read_to_string(&tot_p) {
+                    if let Ok(bytes) = raw.trim().parse::<u64>() {
+                        if bytes > 8 * (1024 * 1024 * 1024) {
+                            return ComponentCheck {
+                                name: "AMDGPU ROCm (gfx1100)",
+                                feature: "AMD RX 7900 XTX",
+                                desc: "Direct Linux amdgpu drm/sysfs VRAM telemetry & ROCm 7.14 execution.",
+                                status: CheckStatus::Ready,
+                                detail: tot_p.parent().unwrap_or(Path::new("/sys/class/drm")).display().to_string(),
+                                size_hint: format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
     let configured = cfg.gpu_tune_exe.trim();
     if !configured.is_empty() && Path::new(configured).is_file() {
         return ComponentCheck {
@@ -841,12 +919,12 @@ fn check_python_312() -> ComponentCheck {
         .or_else(|| find_exe("py"));
     if let Some(p) = fallback {
         let s = p.to_string_lossy();
-        let is_312 = s.contains("312") || s.contains("3.12");
+        let is_ready = cfg!(target_os = "linux") || s.contains("312") || s.contains("3.12") || s.contains("3.13") || s.contains("3.14");
         return ComponentCheck {
-            name: "Python 3.12",
+            name: if cfg!(target_os = "linux") { "Python 3 Runtime" } else { "Python 3.12" },
             feature: "Scripting & Tooling",
-            desc: "Python 3.12 runtime powering CAD, PCB, Zeldovich, and bridge utilities.",
-            status: if is_312 {
+            desc: "Python 3 runtime powering CAD, PCB, Zeldovich, and MCP utilities.",
+            status: if is_ready {
                 CheckStatus::Ready
             } else {
                 CheckStatus::Partial

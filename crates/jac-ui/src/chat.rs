@@ -421,18 +421,21 @@ impl ChatState {
                             action = Some(ChatAction::NewChat);
                         }
 
-                        if let Some(rem) = self.or_remaining {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!("${rem:.2} left"))
-                                    .size(11.0)
-                                    .color(pal.dim),
-                            );
-                            ui.add_space(4.0);
+                        let (m_label, is_local) = self.active_model_display();
+
+                        if !is_local {
+                            if let Some(rem) = self.or_remaining {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("${rem:.2} left"))
+                                        .size(11.0)
+                                        .color(pal.dim),
+                                );
+                                ui.add_space(4.0);
+                            }
                         }
 
                         // Model pill with real glowing violet/accent vector dot (clamped to available width so it never overlaps tok/s)
-                        let (m_label, is_local) = self.active_model_display();
                         let dot_col = if is_local { pal.violet } else { pal.accent };
                         let pill_bg = if is_local {
                             pal.violet.gamma_multiply(0.11).lerp_to_gamma(pal.surface, 0.55)
@@ -890,15 +893,23 @@ impl ChatState {
                                                 ui.with_layout(
                                                     egui::Layout::left_to_right(egui::Align::Center),
                                                     |ui| {
+                                                        let pretty_tool = if let Some(rest) = name.strip_prefix("jac__") {
+                                                            rest.to_string()
+                                                        } else if let Some(rest) = name.strip_prefix("mcp__") {
+                                                            rest.replace("__", " · ")
+                                                        } else {
+                                                            name.clone()
+                                                        };
                                                         ui.add(
                                                             egui::Label::new(
-                                                                RichText::new(name.as_str())
+                                                                RichText::new(pretty_tool)
                                                                     .size((m.body_size - 1.5).max(11.0))
                                                                     .strong()
                                                                     .color(pal.fg),
                                                             )
                                                             .selectable(false),
-                                                        );
+                                                        )
+                                                        .on_hover_text(name.as_str());
                                                         if !summary.is_empty() && ui.available_width() > 36.0 {
                                                             ui.add(
                                                                 egui::Label::new(
@@ -1031,7 +1042,8 @@ impl ChatState {
                                 md_cache,
                                 copied_until,
                             );
-                            if !text.is_empty() && !(streaming && is_last_node) {
+                            let is_short_transition = next_agent && text.chars().count() < 140 && !text.contains("```");
+                            if !text.is_empty() && !(streaming && is_last_node) && !is_short_transition {
                                 ui.horizontal(|ui| {
                                     let ckey = format!("msg:{item_id}");
                                     let copied =
@@ -1103,6 +1115,54 @@ impl ChatState {
                     paint_hydrogen_atom(ui.painter(), atom_center, 7.5, pal.error, pal.bg, AtomMotion::Paused, time, 0.0);
                 }
             });
+        }
+
+        // Cold-start / prefill live status indicator so GPU model spin-up never shows an empty void
+        if streaming && last_non_user.is_none() {
+            let (m_label, is_local) = self.active_model_display();
+            let status_msg = if is_local && !self.strata_loaded {
+                format!("Loading {m_label} into GPU VRAM…")
+            } else {
+                format!("Waiting for {m_label}…")
+            };
+            let row_top = ui.cursor().top();
+            let row_resp = ui.horizontal(|ui| {
+                ui.add_space(m.left_pad);
+                let (gutter_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(m.rail_w, 28.0), egui::Sense::hover());
+                let atom_center = egui::pos2(gutter_rect.center().x, gutter_rect.top() + 14.0);
+                ui.vertical(|ui| {
+                    ui.set_width(m.col_w);
+                    egui::Frame::NONE
+                        .fill(pal.violet.gamma_multiply(0.09).lerp_to_gamma(pal.tool_bg, 0.5))
+                        .stroke(Stroke::new(1.0_f32, pal.violet.gamma_multiply(0.32)))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            let inner_load_w = (m.col_w - 26.0).max(80.0);
+                            ui.set_width(inner_load_w);
+                            ui.set_max_width(inner_load_w);
+                            ui.horizontal(|ui| {
+                                ui.set_max_width(inner_load_w);
+                                ui.spinner();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status_msg)
+                                            .size((m.body_size - 1.5).max(11.0))
+                                            .color(pal.fg.gamma_multiply(0.88)),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                });
+                atom_center
+            });
+            let row_bottom = ui.cursor().top();
+            let atom_center = row_resp.inner;
+            paint_rail_segment(ui.painter(), atom_center.x, row_top, row_bottom, atom_center.y, false, false, pal.border);
+            paint_hydrogen_atom(ui.painter(), atom_center, 7.5, pal.violet, pal.bg, AtomMotion::Active, time, 0.3);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
         }
     }
 
@@ -1344,7 +1404,7 @@ impl ChatState {
                             }
                         }
 
-                        if inner_w >= 390.0 {
+                        if inner_w >= 545.0 {
                             ui.label(
                                 RichText::new("Enter to send · Shift+Enter for new line")
                                     .size(11.0)

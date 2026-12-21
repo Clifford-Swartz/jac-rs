@@ -1736,14 +1736,22 @@ impl JacApp {
                 }));
                 self.chat.push_user(prompt.clone(), images.clone());
                 self.chat.streaming = true;
-                let open_panels: Vec<PanelId> = self
-                    .dock_state
-                    .iter_all_tabs()
-                    .filter_map(|(_, tab)| match tab {
-                        DockTab::Panel(p) => Some(*p),
-                        DockTab::File(_) | DockTab::Pdf(_) => None,
-                    })
-                    .collect();
+                // Only mount toolkits for currently visible/active leaf tabs (not unfocused background tabs),
+                // preventing dormant Sim/PCB tabs from injecting ~25K tokens of schemas into non-hardware chats.
+                let mut open_panels: Vec<PanelId> = Vec::new();
+                for surface in self.dock_state.iter_surfaces() {
+                    if let Some(tree) = surface.node_tree() {
+                        for node in tree.iter() {
+                            if let egui_dock::Node::Leaf { tabs, active, .. } = node {
+                                if let Some(DockTab::Panel(p)) = tabs.get(active.0) {
+                                    if !open_panels.contains(p) {
+                                        open_panels.push(*p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = self.engine.cmd_tx.send(UiCommand::SendPrompt {
                     prompt,
                     images,
@@ -1834,14 +1842,22 @@ impl JacApp {
                 self.push_relay_snapshot();
             }
             ChatAction::ToggleVoice => {
-                let open_panels: Vec<PanelId> = self
-                    .dock_state
-                    .iter_all_tabs()
-                    .filter_map(|(_, tab)| match tab {
-                        DockTab::Panel(p) => Some(*p),
-                        DockTab::File(_) | DockTab::Pdf(_) => None,
-                    })
-                    .collect();
+                // Only mount toolkits for currently visible/active leaf tabs (not unfocused background tabs),
+                // preventing dormant Sim/PCB tabs from injecting ~25K tokens of schemas into non-hardware chats.
+                let mut open_panels: Vec<PanelId> = Vec::new();
+                for surface in self.dock_state.iter_surfaces() {
+                    if let Some(tree) = surface.node_tree() {
+                        for node in tree.iter() {
+                            if let egui_dock::Node::Leaf { tabs, active, .. } = node {
+                                if let Some(DockTab::Panel(p)) = tabs.get(active.0) {
+                                    if !open_panels.contains(p) {
+                                        open_panels.push(*p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = self.engine.cmd_tx.send(UiCommand::ToggleVoice {
                     cwd: self.explorer.current_dir.display().to_string(),
                     open_panels,
@@ -2019,8 +2035,14 @@ impl JacApp {
                     right_cursor_x -= pill_w + 8.0;
                 }
                 if self.chat.strata_loaded {
-                    let is_gguf = self.chat.active_model_id.to_lowercase().ends_with(".gguf");
-                    let rt_name = if is_gguf { "Local" } else { "Strata" };
+                    let mid_low = self.chat.active_model_id.to_lowercase();
+                    let rt_name = if mid_low.contains("glimmer") {
+                        "W4A8"
+                    } else if mid_low.ends_with(".gguf") {
+                        "Local"
+                    } else {
+                        "Strata"
+                    };
                     let lbl = match self.chat.strata_tok_s {
                         Some(t) if t > 0.1 => format!("{rt_name} · {:.0} tok/s", t),
                         _ => format!("{rt_name} live"),
@@ -2755,18 +2777,25 @@ impl eframe::App for JacApp {
             });
             if let Some(img) = shot {
                 if let Some(out_path) = self.pending_screenshot.take() {
-                    if let Some(parent) = out_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
                     let w = img.width() as u32;
                     let h = img.height() as u32;
-                    if let Some(buf) = image::RgbaImage::from_raw(w, h, img.as_raw().to_vec()) {
-                        if buf.save(&out_path).is_ok() {
-                            self.last_screenshot_path = Some(out_path.display().to_string());
-                            self.last_screenshot_ms = jac_core::types::now_epoch_ms();
-                            self.snap_dirty = true;
+                    let raw = img.as_raw().to_vec();
+                    let out_disp = out_path.display().to_string();
+                    self.last_screenshot_path = Some(out_disp);
+                    self.last_screenshot_ms = jac_core::types::now_epoch_ms();
+                    self.snap_dirty = true;
+                    // Encode PNG off the UI render thread so 4K/ultrawide captures never stutter egui
+                    std::thread::spawn(move || {
+                        if let Some(parent) = out_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
                         }
-                    }
+                        if let Some(buf) = image::RgbaImage::from_raw(w, h, raw) {
+                            let tmp = out_path.with_extension("tmp.png");
+                            if buf.save(&tmp).is_ok() {
+                                let _ = std::fs::rename(&tmp, &out_path);
+                            }
+                        }
+                    });
                 }
             } else {
                 // Keep repainting briefly until wgpu delivers the Event::Screenshot frame
@@ -2827,38 +2856,78 @@ fn collect_workspace_files(
     if out.len() >= limit || max_depth == 0 {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for entry in rd.flatten() {
-        if out.len() >= limit {
-            break;
-        }
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_s = name.to_string_lossy();
-        if name_s.starts_with('.') && name_s != ".env" {
+    // Breadth-first scan so shallow workspace/project files are always indexed before deep subdirectories
+    let mut queue = std::collections::VecDeque::<(PathBuf, usize)>::new();
+    queue.push_back((dir.to_path_buf(), 0));
+
+    while let Some((cur_dir, depth)) = queue.pop_front() {
+        if out.len() >= limit || depth >= max_depth {
             continue;
         }
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            if matches!(
-                name_s.as_ref(),
-                "target" | "node_modules" | "__pycache__" | "dist" | "build" | "out" | "venv" | ".venv"
-            ) {
+        let Ok(rd) = std::fs::read_dir(&cur_dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            if out.len() >= limit {
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') && name_s != ".env" && name_s != ".github" {
                 continue;
             }
-            collect_workspace_files(&path, max_depth - 1, limit, seen, out);
-        } else if ft.is_file() {
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let skip_bin = matches!(
-                ext.as_str(),
-                "elf" | "hex" | "bin" | "o" | "obj" | "exe" | "dll" | "pdb" | "lib" | "a" | "so" | "dylib" | "png" | "jpg" | "jpeg" | "ico" | "zip" | "strata" | "gguf" | "safetensors"
-            );
-            if !skip_bin && seen.insert(path.clone()) {
-                out.push(path);
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                if jac_core::search::should_skip_search_dir(&name_s)
+                    || matches!(
+                        name_s.as_ref(),
+                        "Downloads" | "Music" | "Pictures" | "Videos" | "snap"
+                    )
+                {
+                    continue;
+                }
+                if depth + 1 < max_depth {
+                    queue.push_back((path, depth + 1));
+                }
+            } else if ft.is_file() {
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let skip_bin = matches!(
+                    ext.as_str(),
+                    "elf"
+                        | "hex"
+                        | "bin"
+                        | "o"
+                        | "obj"
+                        | "exe"
+                        | "dll"
+                        | "pdb"
+                        | "lib"
+                        | "a"
+                        | "so"
+                        | "dylib"
+                        | "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "ico"
+                        | "zip"
+                        | "strata"
+                        | "gguf"
+                        | "safetensors"
+                        | "q4iq"
+                        | "mp4"
+                        | "wav"
+                );
+                if !skip_bin && seen.insert(path.clone()) {
+                    out.push(path);
+                }
             }
         }
     }
@@ -3099,10 +3168,20 @@ fn run_headless_relay() {
 
 fn main() -> eframe::Result<()> {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WGPU_POWER_PREF").is_none() {
-        // Prefer discrete display GPU (e.g. RX 7900 XTX driving COSMIC Wayland HDMI-A-1) over headless Ryzen iGPU
-        // so Wayland DMA-BUF compositing never fails cross-device texture import.
-        std::env::set_var("WGPU_POWER_PREF", "high");
+    {
+        if std::env::var_os("WGPU_POWER_PREF").is_none() {
+            // Prefer discrete display GPU (e.g. RX 7900 XTX driving COSMIC Wayland HDMI-A-1) over headless Ryzen iGPU
+            // so Wayland DMA-BUF compositing never fails cross-device texture import.
+            std::env::set_var("WGPU_POWER_PREF", "high");
+        }
+        // Default to XWayland when DISPLAY is present unless JAC_FORCE_WAYLAND=1: COSMIC Wayland suspends
+        // wl_surface::frame callbacks on occluded windows, which otherwise freezes :5055 and jaccode.org remote control.
+        if std::env::var_os("WINIT_UNIX_BACKEND").is_none()
+            && std::env::var_os("JAC_FORCE_WAYLAND").is_none()
+            && std::env::var_os("DISPLAY").is_some()
+        {
+            std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+        }
     }
     if std::env::args().any(|a| a == "--headless-relay") {
         run_headless_relay();

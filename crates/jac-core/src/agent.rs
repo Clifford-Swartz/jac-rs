@@ -1238,6 +1238,53 @@ fn panel_toolkit_name(p: PanelId) -> Option<&'static str> {
     }
 }
 
+fn infer_history_toolkits(convo: &[Value]) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for msg in convo {
+        if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(tcs) = msg.get("tool_calls").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        for tc in tcs {
+            let Some(fn_obj) = tc.get("function") else {
+                continue;
+            };
+            let Some(name) = fn_obj.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            if let Some(rest) = name.strip_prefix("mcp__") {
+                if let Some((srv, _)) = rest.split_once("__") {
+                    if !srv.is_empty() {
+                        found.insert(srv.to_lowercase());
+                    }
+                }
+            } else if name.starts_with("jac__pcb_") || name.starts_with("jac__sch_") {
+                found.insert("pcb".into());
+            } else if name.starts_with("jac__sim_") {
+                found.insert("sim".into());
+            } else if name == "jac__use_toolkit" {
+                let raw_args = fn_obj.get("arguments");
+                let dom = match raw_args {
+                    Some(Value::Object(map)) => map.get("domain").and_then(|v| v.as_str()).map(str::to_string),
+                    Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                        .ok()
+                        .and_then(|v| v.get("domain").and_then(|d| d.as_str()).map(str::to_string)),
+                    _ => None,
+                };
+                if let Some(d) = dom {
+                    let dl = d.trim().to_lowercase();
+                    if !dl.is_empty() {
+                        found.insert(dl);
+                    }
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
 fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
     let mut domains = vec!["pcb (Schematic/PCB/KiCad DRC)".to_string(), "sim (Peripheral Pretender Renode+SPICE simulator)".to_string()];
     for (srv, n) in available_mcp {
@@ -1539,6 +1586,46 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
             }),
         },
         ToolDecl {
+            name: "jac__grep".into(),
+            description: "Fast native regex/literal search across workspace text & code files (auto-skips .git, target, node_modules, venvs, and binaries). Returns `path:line: content`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Regex or literal text pattern to search for." },
+                    "path": { "type": "string", "description": "Optional subdirectory or single file path (relative to workspace or absolute)." },
+                    "glob": { "type": "string", "description": "Optional filename glob filter (e.g. '*.rs', '*.{c,h}', 'Cargo.toml')." },
+                    "case_insensitive": { "type": "boolean", "description": "Default false." },
+                    "literal": { "type": "boolean", "description": "Default false: set true to match exact literal characters instead of regex." },
+                    "max_results": { "type": "integer", "description": "Max matching lines to return (default 60, max 200)." }
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__web_search".into(),
+            description: "Search the live web for documentation, papers, repos, news, part numbers, or APIs. Returns top ranked titles, URLs, and snippets.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Web search query." },
+                    "max_results": { "type": "integer", "description": "Number of results to return (default 8, max 15)." }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolDecl {
+            name: "jac__fetch_url".into(),
+            description: "Fetch an http(s) URL and extract clean readable Markdown/text or pretty-printed JSON (strips scripts/styles/nav chrome; zero browser tab overhead).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "HTTP or HTTPS URL to read." },
+                    "max_chars": { "type": "integer", "description": "Max characters of cleaned text to return (default 12000, max 40000)." }
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDecl {
             name: "jac__run_shell".into(),
             description: "Run a shell command (PowerShell on Windows, zsh/sh on macOS/Linux) in the active workspace directory. Optionally set timeout_sec (default 60, max 300).".into(),
             parameters: json!({
@@ -1552,10 +1639,13 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
         },
         ToolDecl {
             name: "jac__recall".into(),
-            description: "Search past JAC conversations for context.".into(),
+            description: "Tokenized BM25 search across past JAC conversations (titles, messages, and tool results).".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "query": { "type": "string" } },
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords or phrase to recall from past conversations." },
+                    "max_hits": { "type": "integer", "description": "Max ranked snippets to return (default 10, max 25)." }
+                },
                 "required": ["query"]
             }),
         },
@@ -2330,7 +2420,8 @@ async fn execute_tool(
                 return ("Specify a toolkit domain (e.g. 'pcb', 'sim', 'cad', or an MCP server name).".into(), true, Vec::new());
             }
             active_toolkits.insert(dom.clone());
-            let mcp_tools = mcp.tools_for_toolkits(active_toolkits).await;
+            let single_dom = std::collections::HashSet::from([dom.clone()]);
+            let mcp_tools = mcp.tools_for_toolkits(&single_dom).await;
             let mut names: Vec<String> = Vec::new();
             if dom == "pcb" {
                 names.extend(pcb_toolkit_tools().into_iter().map(|t| t.name));
@@ -3138,6 +3229,54 @@ async fn execute_tool(
                 Err(e) => (format!("List dir failed: {e}"), true, Vec::new()),
             }
         }
+        "jac__grep" => {
+            let pattern = args
+                .get("pattern")
+                .or_else(|| args.get("query"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let sub_path = args.get("path").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let glob = args.get("glob").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let ci = args.get("case_insensitive").and_then(|x| x.as_bool()).unwrap_or(false);
+            let lit = args.get("literal").and_then(|x| x.as_bool()).unwrap_or(false);
+            let max_res = args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(60) as usize;
+            let cwd_p = PathBuf::from(cwd);
+            match tokio::task::spawn_blocking(move || {
+                crate::search::workspace_grep(
+                    &cwd_p,
+                    &pattern,
+                    sub_path.as_deref(),
+                    glob.as_deref(),
+                    ci,
+                    lit,
+                    max_res,
+                )
+            })
+            .await
+            {
+                Ok(Ok(report)) => (report, false, Vec::new()),
+                Ok(Err(e)) => (format!("Grep error: {e}"), true, Vec::new()),
+                Err(e) => (format!("Grep task panic: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__web_search" => {
+            let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
+            let max_res = args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(8) as usize;
+            let cfg_now = JacConfig::load();
+            match crate::search::web_search(http, &cfg_now, q, max_res).await {
+                Ok(report) => (report, false, Vec::new()),
+                Err(e) => (format!("Web search error: {e}"), true, Vec::new()),
+            }
+        }
+        "jac__fetch_url" => {
+            let url = args.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            let max_chars = args.get("max_chars").and_then(|x| x.as_u64()).unwrap_or(12_000) as usize;
+            match crate::search::fetch_url(http, url, max_chars).await {
+                Ok(report) => (report, false, Vec::new()),
+                Err(e) => (format!("Fetch URL error: {e}"), true, Vec::new()),
+            }
+        }
         "jac__run_shell" => {
             let cmd_str = args.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let timeout_sec = args
@@ -3325,7 +3464,12 @@ async fn execute_tool(
         }
         "jac__recall" => {
             let q = args.get("query").and_then(|x| x.as_str()).unwrap_or("");
-            (storage::search_recall(q, 10), false, Vec::new())
+            let limit = args
+                .get("max_hits")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(10)
+                .clamp(1, 25) as usize;
+            (storage::search_recall(q, limit), false, Vec::new())
         }
         "jac__pcb_state" => {
             if args.get("reset").and_then(|x| x.as_bool()).unwrap_or(false) {
@@ -3523,7 +3667,7 @@ async fn execute_tool(
         }
         "jac__pcb_ee_sanity_check" => {
             match call_pcb_rpc(http, "ee_sanity_check", args).await {
-                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false), Vec::new()),
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false, Vec::new()),
                 Err(e) => (format!("ee_sanity_check failed: {e}"), true, Vec::new()),
             }
         }
@@ -4090,18 +4234,71 @@ fn summarize_tool_call(name: &str, args: &Value) -> String {
         } else {
             "inspect".to_string()
         },
+        "jac__use_toolkit" => args.get("domain").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        "jac__sim_control" => {
+            let act = args.get("action").and_then(|x| x.as_str()).unwrap_or("");
+            let arg = args.get("arg").and_then(|x| x.as_str()).unwrap_or("");
+            if !arg.is_empty() { format!("{act} · {arg}") } else { act.to_string() }
+        }
+        "jac__power_budget" => args
+            .get("device")
+            .or_else(|| args.get("part"))
+            .or_else(|| args.get("mcu"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("MCU power budget")
+            .to_string(),
+        "jac__find_silicon_by_peripherals" => {
+            if let Some(arr) = args.get("peripherals").and_then(|x| x.as_array()) {
+                let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                if !items.is_empty() {
+                    return items.join(" + ");
+                }
+            }
+            args.get("family").and_then(|x| x.as_str()).unwrap_or("peripheral filter").to_string()
+        }
+        "jac__grep" => {
+            let pat = args
+                .get("pattern")
+                .or_else(|| args.get("query"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let glob = args.get("glob").and_then(|x| x.as_str()).unwrap_or("");
+            let path = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            match (!glob.is_empty(), !path.is_empty()) {
+                (true, true) => format!("'{pat}' in {path} ({glob})"),
+                (true, false) => format!("'{pat}' ({glob})"),
+                (false, true) => format!("'{pat}' in {path}"),
+                (false, false) => format!("'{pat}'"),
+            }
+        }
+        "jac__web_search" => args
+            .get("query")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        "jac__fetch_url" => args
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
         _ => args
             .get("action")
+            .or_else(|| args.get("domain"))
+            .or_else(|| args.get("part"))
+            .or_else(|| args.get("part_number"))
+            .or_else(|| args.get("device"))
+            .or_else(|| args.get("mcu"))
             .or_else(|| args.get("window"))
             .or_else(|| args.get("path"))
             .or_else(|| args.get("command"))
             .or_else(|| args.get("panel"))
             .or_else(|| args.get("query"))
+            .or_else(|| args.get("url"))
             .or_else(|| args.get("mode"))
-            .or_else(|| args.get("device"))
             .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string(),
+            .map(|s| s.to_string())
+            .or_else(|| args.get("limit").and_then(|x| x.as_i64()).map(|n| format!("limit={n}")))
+            .unwrap_or_default(),
     }
 }
 
@@ -4426,12 +4623,36 @@ async fn run_turn(
         h.clone()
     };
 
-    // Tab-scoped dynamic toolkits: auto-mount only open tabs' toolkits (plus jac__use_toolkit for on-demand loading)
+    // Tab-scoped + prompt-intent dynamic toolkits: mount visible split tabs' toolkits + any toolkits
+    // already used in this conversation + clear domain intent from the user's prompt (avoids 25K-token
+    // background-tab schema bloat while saving a use_toolkit round-trip on direct requests).
     let mut active_toolkits: std::collections::HashSet<String> = std::collections::HashSet::new();
     for p in &open_panels {
         if let Some(tk) = panel_toolkit_name(*p) {
             active_toolkits.insert(tk.to_string());
         }
+    }
+    for tk in infer_history_toolkits(&convo) {
+        active_toolkits.insert(tk);
+    }
+    let prompt_lc = prompt.to_lowercase();
+    if ["pcb", "kicad", "drc", "erc", "gerber", "schematic", "footprint", "lcsc", "auto-route", "autoroute", "copper pour"]
+        .iter()
+        .any(|kw| prompt_lc.contains(kw))
+    {
+        active_toolkits.insert("pcb".to_string());
+    }
+    if ["renode", "sim panel", "sim bench", "simulator", "curiosity nano", "xplained", "click board", "peripheral-pretender"]
+        .iter()
+        .any(|kw| prompt_lc.contains(kw))
+    {
+        active_toolkits.insert("sim".to_string());
+    }
+    if ["bookmark", "x.com", "tweet", "grok", "youtube", "fishbowl", "transcript"]
+        .iter()
+        .any(|kw| prompt_lc.contains(kw))
+    {
+        active_toolkits.insert("social-yt".to_string());
     }
     let mcp_summary = mcp.server_summary().await;
 
@@ -5111,7 +5332,8 @@ async fn stream_openai_compat(
             supported_levels,
         } => {
             if let Some(level) = crate::strata::resolve_llama_reasoning_effort(*effort, supported_levels) {
-                body["reasoning_effort"] = Value::String(level);
+                body["reasoning_effort"] = Value::String(level.clone());
+                body["chat_template_kwargs"] = json!({ "reasoning_effort": level });
             }
         }
         EffortTarget::OpenRouter(eff) => match eff {
@@ -5487,5 +5709,20 @@ mod tests {
             ),
             "U2: ldo_3v3 (AMS1117-3.3)"
         );
+    }
+
+    #[test]
+    fn infer_history_toolkits_persists_mcp_and_domains_across_turns() {
+        let convo = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"type": "function", "function": {"name": "jac__use_toolkit", "arguments": "{\"domain\": \"Social-YT\"}"}},
+                {"type": "function", "function": {"name": "mcp__social-yt__x_bookmarks", "arguments": "{\"limit\": 1}"}},
+                {"type": "function", "function": {"name": "jac__pcb_add_component", "arguments": "{}"}},
+            ]}),
+        ];
+        let tks = infer_history_toolkits(&convo);
+        assert_eq!(tks, vec!["pcb".to_string(), "social-yt".to_string()]);
+        assert!(infer_history_toolkits(&[json!({"role": "user", "content": "fresh"})]).is_empty());
     }
 }

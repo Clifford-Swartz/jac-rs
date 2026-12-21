@@ -1084,10 +1084,40 @@ impl SimulatorPanel {
         if q.is_empty() {
             return;
         }
+        // If the query explicitly names a PIC32/SAM/AVR/dsPIC silicon part without a direct board ID hit,
+        // prefer matching that silicon family first (e.g. "Curiosity Nano" while inspecting PIC32CM -> PIC32CM board
+        // or synthesize bare chip) rather than falling back to the 8-bit ATmega4809 default.
+        let active_sil_hint = self
+            .silicon_device
+            .as_ref()
+            .map(|d| d.name.to_ascii_lowercase())
+            .unwrap_or_default();
+        let family_prefix = ["pic32cm", "pic32cz", "pic32mz", "pic32mx", "same5", "samd5", "samd21", "samc21", "dspic33"]
+            .into_iter()
+            .find(|p| q.contains(p))
+            .or_else(|| {
+                if q.contains("curiosity") && !q.contains("avr") && !q.contains("atmega") {
+                    ["pic32cm", "pic32cz", "same5", "samd5", "samd21", "samc21"]
+                        .into_iter()
+                        .find(|p| active_sil_hint.contains(p))
+                } else {
+                    None
+                }
+            });
+
         let resolved = self
             .board_catalog
             .iter()
             .find(|e| e.id.eq_ignore_ascii_case(&q) || e.machine.eq_ignore_ascii_case(&q))
+            .or_else(|| {
+                family_prefix.and_then(|fp| {
+                    self.board_catalog.iter().find(|e| {
+                        let hay = format!("{} {} {} {} {}", e.name, e.id, e.machine, e.device, e.part)
+                            .to_ascii_lowercase();
+                        hay.contains(fp)
+                    })
+                })
+            })
             .or_else(|| {
                 let words: Vec<&str> = q.split_whitespace().collect();
                 self.board_catalog.iter().find(|e| {
@@ -1096,9 +1126,16 @@ impl SimulatorPanel {
                     words.iter().all(|w| hay.contains(w))
                 })
             })
-            .map(|e| e.id.clone())
-            .unwrap_or_else(|| query.trim().to_string());
-        self.select_board(egui_ctx, &resolved);
+            .map(|e| e.id.clone());
+
+        if let Some(id) = resolved {
+            self.select_board(egui_ctx, &id);
+        } else if family_prefix.is_some() && !active_sil_hint.is_empty() && q.contains("curiosity") {
+            let synth_dev = active_sil_hint.clone();
+            self.synthesize_and_select_chip(egui_ctx, &synth_dev);
+        } else {
+            self.select_board(egui_ctx, query.trim());
+        }
     }
 
     pub fn open_board_picker(&mut self) {
@@ -2429,13 +2466,13 @@ impl SimulatorPanel {
             ui.ctx().request_repaint_after(Duration::from_millis(900));
         }
 
-        // Calm Top Toolbar (matches polished PCB & Schematic style)
+        // Calm Top Toolbar (wraps cleanly in split view so right-hand controls never collide over Advisor/Silicon)
         egui::Frame::NONE
             .fill(pal.chrome)
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
                     if !self.snap.connected {
                         if ui
@@ -2830,7 +2867,12 @@ impl SimulatorPanel {
                         }
                     });
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let right_layout = if ui.available_width() >= 220.0 {
+                        egui::Layout::right_to_left(egui::Align::Center)
+                    } else {
+                        egui::Layout::left_to_right(egui::Align::Center)
+                    };
+                    ui.with_layout(right_layout, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
                         if ui.selectable_label(self.show_inspector, RichText::new("Inspector").size(11.5)).clicked() {
@@ -2882,7 +2924,14 @@ impl SimulatorPanel {
                             }
                         });
 
-                        ui.label(RichText::new(&self.snap.status).size(10.5).color(pal.dim));
+                        if !self.snap.status.is_empty() && ui.available_width() > 64.0 {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.snap.status).size(10.5).color(pal.dim),
+                                )
+                                .truncate(),
+                            );
+                        }
                     });
                 });
             });

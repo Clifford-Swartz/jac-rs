@@ -310,30 +310,313 @@ pub fn append_decision(entry: &Value) {
     }
 }
 
-pub fn search_recall(query: &str, max_hits: usize) -> String {
-    let q = query.trim().to_lowercase();
-    let idx = load_conversation_index();
-    let mut hits = Vec::new();
-    for meta in idx.into_iter().take(40) {
-        let items = load_conversation(&meta.id);
-        for it in items {
-            let txt = match &it.kind {
-                TimelineKind::User { text, .. } => text,
-                TimelineKind::Assistant { text } => text,
-                _ => continue,
-            };
-            if q.is_empty() || txt.to_lowercase().contains(&q) {
-                let snippet: String = txt.replace('\n', " ").chars().take(220).collect();
-                hits.push(format!("[{} | {}] {}", meta.id, meta.title, snippet));
-                if hits.len() >= max_hits {
-                    break;
-                }
+fn is_recall_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "and"
+            | "for"
+            | "that"
+            | "this"
+            | "with"
+            | "from"
+            | "have"
+            | "has"
+            | "had"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "how"
+            | "are"
+            | "was"
+            | "were"
+            | "been"
+            | "you"
+            | "your"
+            | "our"
+            | "about"
+            | "into"
+            | "can"
+            | "could"
+            | "would"
+            | "should"
+            | "did"
+            | "does"
+    )
+}
+
+fn tokenize_bm25(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter_map(|tok| {
+            let t = tok.trim();
+            if t.len() >= 2 || (t.len() == 1 && t.chars().all(|c| c.is_ascii_digit())) {
+                Some(t.to_lowercase())
+            } else {
+                None
             }
-        }
-        if hits.len() >= max_hits {
-            break;
+        })
+        .collect()
+}
+
+fn extract_best_snippet(text: &str, query_terms: &[String], window_chars: usize) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= window_chars {
+        return clean;
+    }
+    if query_terms.is_empty() {
+        let head: String = chars.into_iter().take(window_chars).collect();
+        return format!("{head}…");
+    }
+
+    let lower = clean.to_lowercase();
+    let mut best_byte_pos: Option<usize> = None;
+    for term in query_terms {
+        if let Some(pos) = lower.find(term.as_str()) {
+            best_byte_pos = Some(match best_byte_pos {
+                Some(cur) => cur.min(pos),
+                None => pos,
+            });
         }
     }
+    let anchor_char = best_byte_pos
+        .map(|b| clean[..b.min(clean.len())].chars().count())
+        .unwrap_or(0);
+    let lead = window_chars / 4;
+    let mut start = anchor_char.saturating_sub(lead);
+    if start + window_chars > chars.len() {
+        start = chars.len().saturating_sub(window_chars);
+    }
+    let end = (start + window_chars).min(chars.len());
+    let slice: String = chars[start..end].iter().collect();
+    match (start > 0, end < chars.len()) {
+        (true, true) => format!("…{slice}…"),
+        (true, false) => format!("…{slice}"),
+        (false, true) => format!("{slice}…"),
+        (false, false) => slice,
+    }
+}
+
+pub(crate) struct RecallDoc {
+    pub conv_id: String,
+    pub conv_rank: usize,
+    pub title: String,
+    pub timestamp: i64,
+    pub role: &'static str,
+    pub text: String,
+}
+
+pub(crate) fn rank_recall_docs(docs: &[RecallDoc], query: &str, max_hits: usize) -> Vec<String> {
+    let limit = max_hits.max(1);
+    let q_trimmed = query.trim();
+    if docs.is_empty() {
+        return Vec::new();
+    }
+
+    let format_date = |ts: i64| -> String {
+        if ts <= 0 {
+            return String::new();
+        }
+        let secs = if ts > 10_000_000_000 { ts / 1000 } else { ts };
+        chrono::DateTime::from_timestamp(secs, 0)
+            .map(|dt| format!(" | {}", dt.format("%Y-%m-%d")))
+            .unwrap_or_default()
+    };
+
+    if q_trimmed.is_empty() {
+        return docs
+            .iter()
+            .take(limit)
+            .map(|d| {
+                let snip = extract_best_snippet(&d.text, &[], 220);
+                format!(
+                    "[{} | {}{} | {}] {}",
+                    d.conv_id,
+                    d.title,
+                    format_date(d.timestamp),
+                    d.role,
+                    snip
+                )
+            })
+            .collect();
+    }
+
+    let raw_q_tokens = tokenize_bm25(q_trimmed);
+    let filtered_q: Vec<String> = raw_q_tokens
+        .iter()
+        .filter(|w| !is_recall_stopword(w))
+        .cloned()
+        .collect();
+    let mut query_terms = if filtered_q.is_empty() {
+        raw_q_tokens
+    } else {
+        filtered_q
+    };
+    query_terms.sort();
+    query_terms.dedup();
+
+    let q_lower = q_trimmed.to_lowercase();
+    if query_terms.is_empty() {
+        return docs
+            .iter()
+            .filter(|d| {
+                d.text.to_lowercase().contains(&q_lower)
+                    || d.title.to_lowercase().contains(&q_lower)
+            })
+            .take(limit)
+            .map(|d| {
+                let snip = extract_best_snippet(&d.text, &[q_lower.clone()], 220);
+                format!(
+                    "[{} | {}{} | {}] {}",
+                    d.conv_id,
+                    d.title,
+                    format_date(d.timestamp),
+                    d.role,
+                    snip
+                )
+            })
+            .collect();
+    }
+
+    // Tokenize documents and compute document frequencies for BM25
+    let n_docs = docs.len() as f64;
+    let mut doc_term_counts: Vec<(usize, std::collections::HashMap<String, usize>, Vec<String>)> =
+        Vec::with_capacity(docs.len());
+    let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut total_len = 0usize;
+
+    let q_set: std::collections::HashSet<&str> = query_terms.iter().map(|s| s.as_str()).collect();
+    for d in docs {
+        let toks = tokenize_bm25(&d.text);
+        let dlen = toks.len().max(1);
+        total_len += dlen;
+        let mut tf_map: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for tok in toks {
+            if q_set.contains(tok.as_str()) {
+                *tf_map.entry(tok).or_insert(0) += 1;
+            }
+        }
+        let title_toks = tokenize_bm25(&d.title);
+        for term in &query_terms {
+            if tf_map.contains_key(term) || title_toks.iter().any(|t| t == term) {
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+        doc_term_counts.push((dlen, tf_map, title_toks));
+    }
+
+    let avgdl = (total_len as f64 / n_docs).max(1.0);
+    let k1 = 1.5_f64;
+    let b = 0.75_f64;
+
+    let mut scored: Vec<(f64, usize)> = Vec::new();
+    for (idx, d) in docs.iter().enumerate() {
+        let (dlen, ref tf_map, ref title_toks) = doc_term_counts[idx];
+        let mut score = 0.0_f64;
+        for term in &query_terms {
+            let df_t = *df.get(term).unwrap_or(&0) as f64;
+            if df_t == 0.0 {
+                continue;
+            }
+            let idf = (1.0 + (n_docs - df_t + 0.5) / (df_t + 0.5)).ln();
+            let tf = *tf_map.get(term).unwrap_or(&0) as f64;
+            if tf > 0.0 {
+                let norm = tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * (dlen as f64 / avgdl)));
+                score += idf * norm;
+            }
+            if title_toks.iter().any(|t| t == term) {
+                score += idf * 2.0;
+            }
+        }
+        if q_lower.len() >= 4 {
+            if d.text.to_lowercase().contains(&q_lower) {
+                score += 2.5;
+            }
+            if d.title.to_lowercase().contains(&q_lower) {
+                score += 2.5;
+            }
+        }
+        if score > 0.0 {
+            // Mild recency tie-breaker
+            score += 0.12 / (1.0 + d.conv_rank as f64 * 0.1);
+            scored.push((score, idx));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Cap per-conversation dominance to 3 passages when multiple conversations match
+    let distinct_convs: std::collections::HashSet<&str> =
+        scored.iter().map(|&(_, i)| docs[i].conv_id.as_str()).collect();
+    let per_conv_cap = if distinct_convs.len() >= 2 { 3usize } else { limit };
+    let mut conv_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut hits = Vec::new();
+
+    for (score, idx) in scored {
+        if hits.len() >= limit {
+            break;
+        }
+        let d = &docs[idx];
+        let entry = conv_counts.entry(d.conv_id.as_str()).or_insert(0);
+        if *entry >= per_conv_cap {
+            continue;
+        }
+        *entry += 1;
+        let snip = extract_best_snippet(&d.text, &query_terms, 240);
+        hits.push(format!(
+            "[{} | {}{} | {} | score={:.2}] {}",
+            d.conv_id,
+            d.title,
+            format_date(d.timestamp),
+            d.role,
+            score,
+            snip
+        ));
+    }
+    hits
+}
+
+pub fn search_recall(query: &str, max_hits: usize) -> String {
+    let idx = load_conversation_index();
+    let mut docs: Vec<RecallDoc> = Vec::new();
+    for (conv_rank, meta) in idx.into_iter().take(200).enumerate() {
+        let items = load_conversation(&meta.id);
+        for it in items {
+            let (role, txt) = match &it.kind {
+                TimelineKind::User { text, .. } => ("User", text.clone()),
+                TimelineKind::Assistant { text } => ("Assistant", text.clone()),
+                TimelineKind::Tool {
+                    name,
+                    summary,
+                    result,
+                    ..
+                } => {
+                    let res_head: String = result
+                        .as_deref()
+                        .unwrap_or("")
+                        .chars()
+                        .take(2_500)
+                        .collect();
+                    ("Tool", format!("{name} ({summary}): {res_head}"))
+                }
+                _ => continue,
+            };
+            if txt.trim().is_empty() {
+                continue;
+            }
+            docs.push(RecallDoc {
+                conv_id: meta.id.clone(),
+                conv_rank,
+                title: meta.title.clone(),
+                timestamp: meta.timestamp,
+                role,
+                text: txt,
+            });
+        }
+    }
+    let hits = rank_recall_docs(&docs, query, max_hits);
     if hits.is_empty() {
         format!("No past conversation matches for '{query}'.")
     } else {
@@ -354,5 +637,51 @@ mod tests {
         assert!(sanitize_conversation_id("a\\b").is_err());
         assert!(sanitize_conversation_id("..").is_err());
         assert!(sanitize_conversation_id("").is_err());
+    }
+
+    #[test]
+    fn bm25_recall_matches_non_adjacent_terms_and_centers_snippet() {
+        let filler = "alpha beta gamma delta epsilon ".repeat(20);
+        let docs = vec![
+            RecallDoc {
+                conv_id: "c1".into(),
+                conv_rank: 0,
+                title: "General Python chat".into(),
+                timestamp: 1_766_200_000,
+                role: "Assistant",
+                text: "Python dictionaries preserve insertion order since 3.7.".into(),
+            },
+            RecallDoc {
+                conv_id: "c2".into(),
+                conv_rank: 1,
+                title: "Automotive MCU selection".into(),
+                timestamp: 1_766_100_000,
+                role: "Assistant",
+                text: format!(
+                    "{filler} We verified PIC32CM5164JH01048 features dual 5V CAN-FD controllers and 64KB SRAM."
+                ),
+            },
+            RecallDoc {
+                conv_id: "c3".into(),
+                conv_rank: 2,
+                title: "X Bookmarks review".into(),
+                timestamp: 1_766_000_000,
+                role: "Tool",
+                text: "mcp__social-yt__x_bookmarks: Roll-JEPA Tianjin University achieved 96.7% on 40 LIBERO tasks.".into(),
+            },
+        ];
+
+        // Non-adjacent multi-term query ("PIC32CM5164JH01048" and "SRAM" separated by 8 words + 600 chars of prefix filler)
+        let hits = rank_recall_docs(&docs, "PIC32CM5164JH01048 CAN-FD SRAM", 5);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].contains("c2 | Automotive MCU selection"));
+        assert!(hits[0].contains("PIC32CM5164JH01048"));
+        assert!(hits[0].contains("CAN-FD"));
+
+        // Tool output recall works too
+        let tool_hits = rank_recall_docs(&docs, "Roll-JEPA LIBERO", 5);
+        assert_eq!(tool_hits.len(), 1);
+        assert!(tool_hits[0].contains("c3"));
+        assert!(tool_hits[0].contains("96.7%"));
     }
 }

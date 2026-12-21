@@ -1711,8 +1711,8 @@ pub fn interact_and_paint_3d(
         }
     }
 
-    // 8. Top-right LIVE 3D badge + Enclosure Fit-Check badge + Bottom-left 3D Orbit HUD
-    let mut badge_y = rect.min.y + 10.0;
+    // 8. Top-right LIVE 3D badge (offset below 30px 3D camera toolbar so it never overlaps 2D Copper) + Bottom-left 3D Orbit HUD
+    let mut badge_y = rect.min.y + 48.0;
     if tel.live_on {
         let dot = if tel.running { "●" } else { "◐" };
         let mesh_tag = if let Some(m) = mesh3d_opt {

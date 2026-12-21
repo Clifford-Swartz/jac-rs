@@ -42,9 +42,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.smoothovalrock.jac</string>
   <key>CFBundleVersion</key>
-  <string>0.5.0</string>
+  <string>0.6.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.0</string>
+  <string>0.6.0</string>
   <key>CFBundleExecutable</key>
   <string>jac-rs</string>
   <key>CFBundlePackageType</key>

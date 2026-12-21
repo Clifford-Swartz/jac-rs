@@ -128,6 +128,31 @@ pub fn install_system_fonts(ctx: &egui::Context) {
             .push("sys_sym".into());
     }
 
+    // CJK / international Unicode fallback so X handles & multilingual snippets never render □□ tofu
+    if let Some(cjk_bytes) = load_first(&[
+        // Linux
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        // Windows
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\YuGothR.ttc",
+        // macOS
+        "/System/Library/Fonts/PingFang.ttc",
+    ]) {
+        fonts.font_data.insert("sys_cjk".into(), Arc::new(FontData::from_owned(cjk_bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .push("sys_cjk".into());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("sys_cjk".into());
+    }
+
     ctx.set_fonts(fonts);
 
     ctx.style_mut(|s| {
