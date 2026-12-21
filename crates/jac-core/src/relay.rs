@@ -154,18 +154,30 @@ pub fn spawn_relay_bridge(
     config: Arc<RwLock<JacConfig>>,
     on_action_wake: impl Fn() + Send + Sync + 'static,
 ) -> RelayBridgeHandle {
+    spawn_relay_bridge_with_snapshot(
+        config,
+        json!({
+            "cwd": "",
+            "activeModel": "",
+            "effort": "auto",
+            "strataLoaded": false,
+            "streaming": false,
+            "localModels": [],
+            "cloudModels": [],
+            "chatItems": [],
+        }),
+        on_action_wake,
+    )
+}
+
+pub fn spawn_relay_bridge_with_snapshot(
+    config: Arc<RwLock<JacConfig>>,
+    initial_snapshot: Value,
+    on_action_wake: impl Fn() + Send + Sync + 'static,
+) -> RelayBridgeHandle {
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Value>();
     let (action_tx, action_rx) = crossbeam_channel::unbounded::<RelayAppAction>();
-    let latest_snapshot = Arc::new(RwLock::new(json!({
-        "cwd": "",
-        "activeModel": "",
-        "effort": "auto",
-        "strataLoaded": false,
-        "streaming": false,
-        "localModels": [],
-        "cloudModels": [],
-        "chatItems": [],
-    })));
+    let latest_snapshot = Arc::new(RwLock::new(initial_snapshot));
     let snap_clone = latest_snapshot.clone();
     let wake = Arc::new(on_action_wake);
 
@@ -465,8 +477,10 @@ async fn dial_relay(
     let mut req = ws_url.into_client_request()?;
     let bearer = HeaderValue::from_str(&format!("Bearer {token}"))?;
     req.headers_mut().insert(AUTHORIZATION, bearer);
-    req.headers_mut()
-        .insert("User-Agent", HeaderValue::from_static("jac-rs/0.4.0"));
+    req.headers_mut().insert(
+        "User-Agent",
+        HeaderValue::from_static(concat!("jac-rs/", env!("CARGO_PKG_VERSION"))),
+    );
 
     let (stream, _) =
         tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async(req))
@@ -503,6 +517,7 @@ fn handle_incoming_command(
                 out["clientId"] = Value::String(cid);
             }
             let _ = reply_tx.send(out);
+            wake();
         }
         "chat.send" => {
             if let Some(prompt) = msg.get("prompt").and_then(|x| x.as_str()) {

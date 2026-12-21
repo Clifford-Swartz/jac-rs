@@ -1058,26 +1058,16 @@ async fn refresh_credits(
     }
 }
 
-async fn refresh_models(
-    http: &reqwest::Client,
+fn discover_local_models_with_state(
     cfg: &JacConfig,
-    strata: &Arc<AsyncMutex<Option<StrataRuntime>>>,
-    strata_http: &Arc<AsyncMutex<Option<StrataHttpRuntime>>>,
-    tx: &Sender<UiEvent>,
-    wake: &Arc<dyn Fn() + Send + Sync>,
-) {
+    strata_loaded: bool,
+    active_http_cfg: Option<&str>,
+) -> Vec<ModelEntry> {
     let mut local = Vec::new();
-    let strata_loaded = strata.lock().await.is_some();
-    let active_http_cfg = strata_http
-        .lock()
-        .await
-        .as_ref()
-        .map(|rt| normalize_path_key(&rt.config_path.to_string_lossy()));
 
-    // 0. Strata q4_lite HTTP models (Qwen4-35B-A3B Plato v3 Heretic, Clean, Stock, etc.)
+    // 0. Strata q4_lite / HIP HTTP models (Muse Glimmer 1.5 Plato v2 Heretic, Qwen4 Plato v3, etc.)
     for spec in discover_strata_http_configs(cfg) {
         let is_loaded = active_http_cfg
-            .as_deref()
             .map(|p| p == normalize_path_key(&spec.config_path.to_string_lossy()))
             .unwrap_or(false);
         local.push(ModelEntry {
@@ -1114,10 +1104,9 @@ async fn refresh_models(
         });
     }
 
-    // 2. Scan GGUF models (Metal llama-server on Apple Silicon / CUDA-Vulkan llama-server elsewhere)
+    // 2. Scan GGUF models (Metal llama-server on Apple Silicon / ROCm-CUDA-Vulkan llama-server elsewhere)
     for g in discover_local_gguf_models(cfg) {
         let is_loaded = active_http_cfg
-            .as_deref()
             .map(|p| p == normalize_path_key(&g.path.to_string_lossy()))
             .unwrap_or(false);
         local.push(ModelEntry {
@@ -1128,6 +1117,82 @@ async fn refresh_models(
             loaded: is_loaded,
         });
     }
+
+    let active_id = cfg.active_model_id();
+    local.sort_by_key(|m| {
+        if m.id == active_id {
+            0usize
+        } else if m.id.contains("muse-glimmer-1.5") && m.id.contains("heretic") {
+            1usize
+        } else if m.id.contains("muse-glimmer-1.5") {
+            2usize
+        } else {
+            3usize
+        }
+    });
+    local
+}
+
+pub fn discover_local_models_sync(cfg: &JacConfig) -> Vec<ModelEntry> {
+    discover_local_models_with_state(cfg, false, None)
+}
+
+pub fn default_cloud_models_seed(cfg: &JacConfig) -> Vec<ModelEntry> {
+    let mut cloud = Vec::new();
+    let defaults = [
+        ("or:z-ai/glm-5.2", "GLM 5.2"),
+        ("or:google/gemini-2.5-pro", "Gemini 2.5 Pro"),
+        ("or:deepseek/deepseek-v3.2", "DeepSeek V3.2"),
+        ("or:openai/gpt-4o", "GPT-4o"),
+    ];
+    for fav in &cfg.favorite_models {
+        if let Some(slug) = fav.strip_prefix("or:") {
+            let label = defaults
+                .iter()
+                .find(|(id, _)| *id == fav.as_str())
+                .map(|(_, l)| (*l).to_string())
+                .unwrap_or_else(|| slug.to_string());
+            if !cloud.iter().any(|m: &ModelEntry| m.id == *fav) {
+                cloud.push(ModelEntry {
+                    id: fav.clone(),
+                    label,
+                    is_local: false,
+                    size_label: "Cloud".into(),
+                    loaded: false,
+                });
+            }
+        }
+    }
+    for (id, label) in defaults {
+        if !cloud.iter().any(|m| m.id == id) {
+            cloud.push(ModelEntry {
+                id: id.into(),
+                label: label.into(),
+                is_local: false,
+                size_label: "Cloud".into(),
+                loaded: false,
+            });
+        }
+    }
+    cloud
+}
+
+async fn refresh_models(
+    http: &reqwest::Client,
+    cfg: &JacConfig,
+    strata: &Arc<AsyncMutex<Option<StrataRuntime>>>,
+    strata_http: &Arc<AsyncMutex<Option<StrataHttpRuntime>>>,
+    tx: &Sender<UiEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let strata_loaded = strata.lock().await.is_some();
+    let active_http_cfg = strata_http
+        .lock()
+        .await
+        .as_ref()
+        .map(|rt| normalize_path_key(&rt.config_path.to_string_lossy()));
+    let mut local =
+        discover_local_models_with_state(cfg, strata_loaded, active_http_cfg.as_deref());
 
     // 2b. Apple Silicon LM Studio (:1234) & MLX server (:8080 OpenAI /v1/models)
     for (prefix, tag, base_url) in [
@@ -1181,11 +1246,7 @@ async fn refresh_models(
     }
 
     // 4. OpenRouter cloud models
-    let mut cloud = vec![
-        ModelEntry { id: "or:anthropic/claude-sonnet-4".into(), label: "Claude Sonnet 4".into(), is_local: false, size_label: "Cloud".into(), loaded: false },
-        ModelEntry { id: "or:openai/gpt-4o".into(), label: "GPT-4o".into(), is_local: false, size_label: "Cloud".into(), loaded: false },
-        ModelEntry { id: "or:google/gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), is_local: false, size_label: "Cloud".into(), loaded: false },
-    ];
+    let mut cloud = default_cloud_models_seed(cfg);
     if !cfg.openrouter_api_key.trim().is_empty() {
         if let Ok(resp) = http
             .get("https://openrouter.ai/api/v1/models")

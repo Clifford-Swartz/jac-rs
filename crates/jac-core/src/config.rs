@@ -238,6 +238,17 @@ pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
         .unwrap_or_else(|| anyhow::anyhow!("Failed to atomically replace {}", path.display())))
 }
 
+fn model_id_usable(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(local_path) = trimmed.strip_prefix("local:") {
+        return Path::new(local_path).is_file();
+    }
+    true
+}
+
 impl JacConfig {
     pub(crate) fn load_from_path(p: &Path) -> Self {
         if let Ok(raw) = std::fs::read_to_string(p) {
@@ -278,24 +289,37 @@ impl JacConfig {
     }
 
     pub fn active_model_id(&self) -> String {
-        if !self.last_model.is_empty() {
+        if model_id_usable(&self.last_model) {
             return self.last_model.clone();
         }
-        if !self.default_model.is_empty() {
+        if model_id_usable(&self.default_model) {
             return self.default_model.clone();
         }
         #[cfg(target_os = "linux")]
         {
-            let heretic_cfg = Path::new("/vault/models/muse-glimmer-1.5/strata-muse-glimmer-1.5-30b-plato-v2-heretic-hip.json");
-            if heretic_cfg.is_file() {
-                return format!("local:{}", heretic_cfg.display());
+            for candidate in [
+                "/vault/models/muse-glimmer-1.5/strata-muse-glimmer-1.5-30b-plato-v2-heretic-hip.json",
+                "/mnt/e/hot_models/muse-glimmer-1.5/strata-muse-glimmer-1.5-30b-plato-v2-heretic-hip.json",
+                "/vault/models/muse-glimmer-1.5/strata-muse-glimmer-1.5-30b-plato-v2-hip.json",
+            ] {
+                let p = Path::new(candidate);
+                if p.is_file() {
+                    return format!("local:{}", p.display());
+                }
             }
         }
         let pack = PathBuf::from(&self.strata_model_path);
         if pack.is_file() {
             return format!("local:{}", pack.display());
         }
-        "or:anthropic/claude-sonnet-4".into()
+        let gguf = PathBuf::from(&self.local_model_path);
+        if gguf.is_file() {
+            return format!("local:{}", gguf.display());
+        }
+        if let Some(fav) = self.favorite_models.iter().find(|m| model_id_usable(m)) {
+            return fav.clone();
+        }
+        "or:z-ai/glm-5.2".into()
     }
 
     pub fn is_strata_model(&self, model_id: &str) -> bool {
@@ -453,5 +477,20 @@ mod tests {
         assert!(bak_txt.contains("sk-or-precious"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_model_skips_missing_local_paths_and_avoids_claude_default() {
+        let mut cfg = JacConfig::default();
+        cfg.last_model = "local:E:\\missing\\stale-windows-model.gguf".into();
+        cfg.default_model = "local:/nonexistent/path/model.json".into();
+        cfg.strata_model_path = "E:/missing/Inkling.strata".into();
+        cfg.local_model_path = "E:/missing/Qwen.gguf".into();
+        cfg.favorite_models.clear();
+
+        let resolved = cfg.active_model_id();
+        assert!(!resolved.contains("missing"));
+        assert!(!resolved.contains("nonexistent"));
+        assert!(!resolved.contains("claude"));
     }
 }

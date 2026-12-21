@@ -9,7 +9,7 @@ use egui_dock::{DockArea, DockState, TabIndex, TabViewer};
 use jac_core::agent::{spawn_engine, JacEngineHandle};
 use jac_core::config::JacConfig;
 use jac_core::relay::{
-    current_relay_status, spawn_relay_bridge, timeline_item_to_wire, RelayAppAction,
+    current_relay_status, spawn_relay_bridge_with_snapshot, timeline_item_to_wire, RelayAppAction,
     RelayBridgeHandle,
 };
 use jac_core::types::{EffortMode, McpServerStatus, PanelId, TimelineKind, UiCommand, UiEvent};
@@ -382,19 +382,17 @@ impl JacApp {
             s.interaction.tooltip_delay = 0.35;
         });
 
-        let initial_model = if !cfg.last_model.is_empty() {
-            cfg.last_model.clone()
-        } else if !cfg.default_model.is_empty() {
-            cfg.default_model.clone()
-        } else if !cfg.strata_model_path.is_empty() {
-            format!("local:{}", cfg.strata_model_path)
-        } else {
-            String::new()
-        };
+        let initial_model = cfg.active_model_id();
         let initial_effort = EffortMode::from_str(&cfg.strata_reasoning_effort);
         let initial_dir = resolve_initial_cwd(&cfg);
+        let initial_cwd = initial_dir.display().to_string().replace('\\', "/");
         let explorer = ExplorerState::new(initial_dir);
         let dock_state = DockState::new(vec![DockTab::Panel(PanelId::Chat)]);
+        let current_conv_id = new_conv_id();
+        let mut chat = ChatState::new(initial_model.clone(), initial_effort);
+        chat.local_models = jac_core::agent::discover_local_models_sync(&cfg);
+        chat.cloud_models = jac_core::agent::default_cloud_models_seed(&cfg);
+        chat.history_list = jac_core::storage::load_conversation_index();
         let ctrl_port: u16 = std::env::var("JAC_CONTROL_PORT")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -403,25 +401,48 @@ impl JacApp {
             "ok": true,
             "app": "jac-rs",
             "control_port": ctrl_port,
+            "active_panel": "Chat",
+            "streaming": false,
+            "active_model": initial_model,
+            "effort": initial_effort.as_str(),
+            "tok_s": 0.0,
+            "strata_loaded": false,
         })));
+        let initial_relay_snap = serde_json::json!({
+            "cwd": initial_cwd,
+            "activeModel": chat.active_model_id,
+            "effort": chat.effort.as_str(),
+            "strataLoaded": false,
+            "strataTokS": 0.0,
+            "streaming": false,
+            "currentConvId": current_conv_id,
+            "conversations": chat.history_list,
+            "localModels": chat.local_models,
+            "cloudModels": chat.cloud_models,
+            "chatItems": [],
+        });
         let ctrl_rx = spawn_control_server(ctrl_port, cc.egui_ctx.clone(), state_snap.clone());
         let relay_wake = cc.egui_ctx.clone();
-        let relay = spawn_relay_bridge(engine.config.clone(), move || {
-            relay_wake.request_repaint();
-        });
+        let relay = spawn_relay_bridge_with_snapshot(
+            engine.config.clone(),
+            initial_relay_snap,
+            move || {
+                relay_wake.request_repaint();
+            },
+        );
 
         Self {
             engine,
             pal,
             dock_state,
-            chat: ChatState::new(initial_model, initial_effort),
+            chat,
             explorer,
             explorer_open: true,
             panels: PanelDeck::new(),
             open_files: HashMap::new(),
             open_pdfs: HashMap::new(),
             mcp_statuses: Vec::new(),
-            current_conv_id: new_conv_id(),
+            current_conv_id,
             rail_expanded: false,
             rail_hover_start: None,
             rail_leave_start: None,
@@ -2962,12 +2983,27 @@ fn run_headless_relay() {
     use jac_core::types::PermissionMode;
 
     let engine = spawn_engine(|| {});
-    let relay = spawn_relay_bridge(engine.config.clone(), || {});
     let cfg = engine.config.read().clone();
     let cwd = resolve_initial_cwd(&cfg).display().to_string().replace('\\', "/");
     let mut chat = ChatState::new(cfg.active_model_id(), EffortMode::from_str(&cfg.strata_reasoning_effort));
+    chat.local_models = jac_core::agent::discover_local_models_sync(&cfg);
+    chat.cloud_models = jac_core::agent::default_cloud_models_seed(&cfg);
     chat.history_list = jac_core::storage::load_conversation_index();
     let mut current_conv_id = new_conv_id();
+    let initial_relay_snap = serde_json::json!({
+        "cwd": cwd,
+        "currentConvId": current_conv_id,
+        "activeModel": chat.active_model_id,
+        "effort": chat.effort.as_str(),
+        "strataLoaded": chat.strata_loaded,
+        "strataTokS": chat.strata_tok_s,
+        "streaming": chat.streaming,
+        "localModels": chat.local_models,
+        "cloudModels": chat.cloud_models,
+        "conversations": chat.history_list,
+        "chatItems": [],
+    });
+    let relay = spawn_relay_bridge_with_snapshot(engine.config.clone(), initial_relay_snap, || {});
 
     let sync_snap = |chat: &ChatState, current_conv_id: &str, cwd: &str, relay: &RelayBridgeHandle, broadcast: bool| {
         let wire_items: Vec<serde_json::Value> = chat.items.iter().map(timeline_item_to_wire).collect();
