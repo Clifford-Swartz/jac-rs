@@ -910,17 +910,26 @@ impl ChatState {
                                                             .selectable(false),
                                                         )
                                                         .on_hover_text(name.as_str());
-                                                        if !summary.is_empty() && ui.available_width() > 36.0 {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(summary.as_str())
-                                                                        .monospace()
-                                                                        .size((m.body_size - 2.5).max(10.0))
-                                                                        .color(pal.dim),
-                                                                )
-                                                                .truncate()
-                                                                .selectable(false),
-                                                            );
+                                                        let hdr_summary: Option<(&str, egui::Color32)> = if !summary.is_empty() {
+                                                            Some((summary.as_str(), pal.dim))
+                                                        } else if matches!(status, ToolStatus::Error) {
+                                                            Some(("(truncated / invalid args)", pal.error.gamma_multiply(0.85)))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        if let Some((sum_txt, sum_col)) = hdr_summary {
+                                                            if ui.available_width() > 36.0 {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(sum_txt)
+                                                                            .monospace()
+                                                                            .size((m.body_size - 2.5).max(10.0))
+                                                                            .color(sum_col),
+                                                                    )
+                                                                    .truncate()
+                                                                    .selectable(false),
+                                                                );
+                                                            }
                                                         }
                                                     },
                                                 );
@@ -936,15 +945,36 @@ impl ChatState {
                                         ui.separator();
                                         if !args_json.is_empty() && args_json != "{}" {
                                             ui.label(RichText::new("Arguments").size(10.5).color(pal.dim));
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(args_json.as_str())
-                                                        .monospace()
-                                                        .size((m.body_size - 2.5).max(10.5))
-                                                        .color(pal.fg.gamma_multiply(0.85)),
-                                                )
-                                                .wrap(),
-                                            );
+                                            let formatted_args = serde_json::from_str::<serde_json::Value>(args_json.as_str())
+                                                .ok()
+                                                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                                                .unwrap_or_else(|| args_json.replace("\\n", "\n"));
+                                            const ARGS_HEAD_CHARS: usize = 700;
+                                            const ARGS_TAIL_CHARS: usize = 500;
+                                            let arg_chars = formatted_args.chars().count();
+                                            let args_preview = if arg_chars > ARGS_HEAD_CHARS + ARGS_TAIL_CHARS + 64 {
+                                                let h: String = formatted_args.chars().take(ARGS_HEAD_CHARS).collect();
+                                                let t: String = formatted_args.chars().skip(arg_chars - ARGS_TAIL_CHARS).collect();
+                                                let omitted = arg_chars - ARGS_HEAD_CHARS - ARGS_TAIL_CHARS;
+                                                format!("{h}\n… ({omitted} chars omitted) …\n{t}")
+                                            } else {
+                                                formatted_args
+                                            };
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(format!("tool_args_{item_id}"))
+                                                .max_height(180.0)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&args_preview)
+                                                                .monospace()
+                                                                .size((m.body_size - 2.5).max(10.5))
+                                                                .color(pal.fg.gamma_multiply(0.85)),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
                                         }
                                         if let Some(res) = result {
                                             ui.add_space(4.0);

@@ -69,6 +69,7 @@ enum RemoteCmd {
     NewChat,
     SelectModel(String),
     SetEffort(String),
+    LoadConversation(String),
     Screenshot(Option<PathBuf>),
     Toast(String),
 }
@@ -259,6 +260,11 @@ fn spawn_control_server(
                                 .get("effort")
                                 .and_then(|x| x.as_str())
                                 .map(|s| RemoteCmd::SetEffort(s.to_string())),
+                            "load_conv" => v
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| RemoteCmd::LoadConversation(s.trim().to_string())),
                             "screenshot" => Some(RemoteCmd::Screenshot(
                                 v.get("path")
                                     .and_then(|x| x.as_str())
@@ -1245,6 +1251,9 @@ impl JacApp {
                 }
                 RemoteCmd::SetEffort(eff) => {
                     self.handle_chat_action(ChatAction::CycleEffort(EffortMode::from_str(&eff)));
+                }
+                RemoteCmd::LoadConversation(id) => {
+                    self.handle_chat_action(ChatAction::LoadConversation(id));
                 }
                 RemoteCmd::Screenshot(opt_path) => {
                     let out_path = opt_path.unwrap_or_else(|| {

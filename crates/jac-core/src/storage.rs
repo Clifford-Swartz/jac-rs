@@ -129,6 +129,7 @@ pub fn load_conversation(id: &str) -> Vec<TimelineItem> {
                 for (ti, t) in tools.iter().enumerate() {
                     let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("tool").to_string();
                     let args_val = t.get("args").cloned().unwrap_or(json!({}));
+                    let summary = crate::agent::summarize_tool_call(&name, &args_val);
                     let args_json = serde_json::to_string_pretty(&args_val).unwrap_or_default();
                     let result = t.get("result").and_then(|x| x.as_str()).map(|s| s.to_string());
                     let is_err = t.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -139,7 +140,7 @@ pub fn load_conversation(id: &str) -> Vec<TimelineItem> {
                         kind: TimelineKind::Tool {
                             tool_use_id: format!("restored-{idx}-{ti}"),
                             name,
-                            summary: String::new(),
+                            summary,
                             args_json,
                             result,
                             status: if is_err { ToolStatus::Error } else { ToolStatus::Done },

@@ -1617,16 +1617,16 @@ fn core_tools(available_mcp: &[(String, usize)]) -> Vec<ToolDecl> {
         },
         ToolDecl {
             name: "jac__write_file".into(),
-            description: "Write UTF-8 text to a file on disk (automatically opens/updates code files in JAC's split Code Editor beside Chat).".into(),
+            description: "Write UTF-8 text to a file on disk (automatically opens/updates code files in JAC's split Code Editor beside Chat). Always pass `path` FIRST (must be a file path, not a directory), then `content`.".into(),
             parameters: json!({
                 "type": "object",
-                "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+                "properties": { "path": { "type": "string", "description": "Target file path (pass first; never a directory)." }, "content": { "type": "string" } },
                 "required": ["path", "content"]
             }),
         },
         ToolDecl {
             name: "jac__edit_file".into(),
-            description: "Surgically replace an exact `old_text` snippet with `new_text` in an existing UTF-8 file (never use `sed -i` for code edits; automatically refreshes JAC's split Code Editor).".into(),
+            description: "Surgically replace an exact `old_text` snippet with `new_text` in an existing UTF-8 file (never use `sed -i` for code edits; automatically refreshes JAC's split Code Editor). Pass `path` first.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -3203,29 +3203,57 @@ async fn execute_tool(
             }
         }
         "jac__write_file" => {
-            let p = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            let p_raw = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            let p = p_raw.trim();
             let content = args.get("content").and_then(|x| x.as_str()).unwrap_or("");
-            let full = resolve_path(cwd, p);
-            if let Some(parent) = full.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&full, content) {
-                Ok(_) => {
-                    if should_auto_open_in_editor(&full) {
-                        emit(tx, wake, UiEvent::OpenFile { path: full.clone(), beside_chat: true });
+            if p.is_empty() {
+                (
+                    "Write failed: missing non-empty `path` parameter. Pass a target file path first (e.g. `script.py`), then `content`.".into(),
+                    true,
+                    Vec::new(),
+                )
+            } else {
+                let full = resolve_path(cwd, p);
+                if full.is_dir() || p.ends_with('/') || p.ends_with('\\') {
+                    (
+                        format!(
+                            "Write failed: '{}' is a directory, not a file path. Pass a file path inside that directory (or create directories via `jac__run_shell` `mkdir -p`).",
+                            full.display()
+                        ),
+                        true,
+                        Vec::new(),
+                    )
+                } else {
+                    if let Some(parent) = full.parent() {
+                        let _ = std::fs::create_dir_all(parent);
                     }
-                    (format!("Wrote {} bytes to {}", content.len(), full.display()), false, Vec::new())
+                    match std::fs::write(&full, content) {
+                        Ok(_) => {
+                            if should_auto_open_in_editor(&full) {
+                                emit(tx, wake, UiEvent::OpenFile { path: full.clone(), beside_chat: true });
+                            }
+                            (format!("Wrote {} bytes to {}", content.len(), full.display()), false, Vec::new())
+                        }
+                        Err(e) => (format!("Write failed ({}): {e}", full.display()), true, Vec::new()),
+                    }
                 }
-                Err(e) => (format!("Write failed: {e}"), true, Vec::new()),
             }
         }
         "jac__edit_file" => {
-            let p = args.get("path").and_then(|x| x.as_str()).unwrap_or("");
+            let p = args.get("path").and_then(|x| x.as_str()).unwrap_or("").trim();
             let old_text = args.get("old_text").and_then(|x| x.as_str()).unwrap_or("");
             let new_text = args.get("new_text").and_then(|x| x.as_str()).unwrap_or("");
             let replace_all = args.get("replace_all").and_then(|x| x.as_bool()).unwrap_or(false);
             let full = resolve_path(cwd, p);
-            if old_text.is_empty() {
+            if p.is_empty() {
+                ("Edit failed: missing non-empty `path` parameter.".into(), true, Vec::new())
+            } else if full.is_dir() {
+                (
+                    format!("Edit failed: '{}' is a directory, not a file.", full.display()),
+                    true,
+                    Vec::new(),
+                )
+            } else if old_text.is_empty() {
                 ("Edit failed: `old_text` must not be empty.".into(), true, Vec::new())
             } else {
                 match std::fs::read_to_string(&full) {
@@ -3297,8 +3325,16 @@ async fn execute_tool(
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            let sub_path = args.get("path").and_then(|x| x.as_str()).map(|s| s.to_string());
-            let glob = args.get("glob").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let sub_path = args
+                .get("path")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let glob = args
+                .get("glob")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let ci = args.get("case_insensitive").and_then(|x| x.as_bool()).unwrap_or(false);
             let lit = args.get("literal").and_then(|x| x.as_bool()).unwrap_or(false);
             let max_res = args.get("max_results").and_then(|x| x.as_u64()).unwrap_or(60) as usize;
@@ -4133,7 +4169,23 @@ pub async fn import_sim_bench_to_pcb(
 }
 
 fn resolve_path(cwd: &str, p: &str) -> PathBuf {
-    let pb = PathBuf::from(p);
+    let trimmed = p.trim();
+    if trimmed.is_empty() {
+        return PathBuf::from(cwd);
+    }
+    if trimmed == "~" {
+        if let Some(h) = dirs::home_dir() {
+            return h;
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(h) = dirs::home_dir() {
+            return h.join(rest);
+        }
+    }
+    let pb = PathBuf::from(trimmed);
     if pb.is_absolute() {
         pb
     } else {
@@ -4196,8 +4248,8 @@ fn encode_image_for_http(raw: &str) -> String {
     format!("data:{mime};base64,{b64}")
 }
 
-fn summarize_tool_call(name: &str, args: &Value) -> String {
-    match name {
+pub(crate) fn summarize_tool_call(name: &str, args: &Value) -> String {
+    let raw = match name {
         "jac__pcb_add_wire" => {
             let fc = args.get("from_comp").and_then(|x| x.as_str()).unwrap_or("");
             let fp = args.get("from_pin").and_then(|x| x.as_str()).unwrap_or("");
@@ -4360,7 +4412,12 @@ fn summarize_tool_call(name: &str, args: &Value) -> String {
             .map(|s| s.to_string())
             .or_else(|| args.get("limit").and_then(|x| x.as_i64()).map(|n| format!("limit={n}")))
             .unwrap_or_default(),
-    }
+    };
+    raw.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn should_auto_open_in_editor(path: &Path) -> bool {
@@ -4507,6 +4564,325 @@ fn clip_head_tail(s: &str, head_chars: usize, tail_chars: usize) -> String {
     let tail: String = s.chars().skip(total - tail_chars).collect();
     let omitted = total - head_chars - tail_chars;
     format!("{head}\n\n... [{omitted} chars omitted — showing head + tail] ...\n\n{tail}")
+}
+
+/// Conservative token estimator tuned against Glimmer 1.5's 200K BPE + `<atem:function_calls>`
+/// Jinja chat template (~2.7-2.8 UTF-8 bytes/token across mixed code, paths, JSON, and CJK).
+fn estimate_value_tokens(v: &Value) -> usize {
+    match v {
+        Value::Null => 1,
+        Value::Bool(_) | Value::Number(_) => 2,
+        Value::String(s) => {
+            if s.starts_with("data:image/") {
+                1350
+            } else {
+                s.len().div_ceil(3) + (s.len() / 11)
+            }
+        }
+        Value::Array(arr) => arr.iter().map(estimate_value_tokens).sum::<usize>() + 4,
+        Value::Object(map) => {
+            if map
+                .get("type")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| matches!(t, "image_url" | "image" | "input_image"))
+            {
+                return 1350;
+            }
+            map.iter()
+                .map(|(k, val)| k.len().div_ceil(3) + estimate_value_tokens(val) + 2)
+                .sum::<usize>()
+                + 6
+        }
+    }
+}
+
+pub(crate) fn estimate_request_tokens(messages: &[Value], tools: &[Value]) -> usize {
+    let msg_toks: usize = messages
+        .iter()
+        .map(|m| estimate_value_tokens(m) + 18)
+        .sum();
+    let tool_toks: usize = tools.iter().map(|t| estimate_value_tokens(t) + 12).sum();
+    msg_toks + tool_toks + 96
+}
+
+fn compact_tool_text_block(s: &str, head_chars: usize, tail_chars: usize) -> Option<String> {
+    if s.contains("[compacted earlier tool output") {
+        return None;
+    }
+    let total = s.chars().count();
+    if total <= head_chars + tail_chars + 160 {
+        return None;
+    }
+    let head: String = s.chars().take(head_chars).collect();
+    let tail: String = s.chars().skip(total - tail_chars).collect();
+    let omitted = total - head_chars - tail_chars;
+    Some(format!(
+        "{head}\n... [compacted earlier tool output ({omitted} chars omitted) to preserve KV headroom; re-read file if exact middle lines are needed] ...\n{tail}"
+    ))
+}
+
+fn compact_tool_args_json(raw_args: &str, keep_chars: usize) -> Option<String> {
+    if raw_args.len() <= keep_chars * 2 + 240
+        || raw_args.contains("[earlier tool argument compacted")
+    {
+        return None;
+    }
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(raw_args) else {
+        return None;
+    };
+    let mut changed = false;
+    for (k, v) in map.iter_mut() {
+        if matches!(
+            k.as_str(),
+            "path" | "url" | "query" | "action" | "device" | "part" | "domain" | "pattern"
+        ) {
+            continue;
+        }
+        if let Value::String(s) = v {
+            let total = s.chars().count();
+            if total > keep_chars + 200 {
+                let head: String = s.chars().take(keep_chars).collect();
+                *v = Value::String(format!(
+                    "{head}\n... [earlier tool argument compacted ({total} chars total); target state is on disk]"
+                ));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        serde_json::to_string(&Value::Object(map)).ok()
+    } else {
+        None
+    }
+}
+
+/// Hysteresis-based sliding context compaction:
+/// - Does ZERO mutations while `est <= high_water_tokens` so `llama-server` gets 100% KV prefix cache hits.
+/// - Once `est > high_water_tokens` (or `force_emergency` after a `finish_reason == "length"` truncation),
+///   compacts oldest reasoning blocks, oldest tool outputs, and oversized older tool arguments down to
+///   `low_water_tokens`, freeing ~15K-35K tokens of generation + DFlash-2 headroom in a single pass.
+pub(crate) fn compact_convo_for_context_budget(
+    messages: &mut [Value],
+    tools: &[Value],
+    high_water_tokens: usize,
+    low_water_tokens: usize,
+    force_emergency: bool,
+) -> bool {
+    let mut est = estimate_request_tokens(messages, tools);
+    if !force_emergency && est <= high_water_tokens {
+        return false;
+    }
+    let target = if force_emergency {
+        (low_water_tokens * 3) / 4
+    } else {
+        low_water_tokens
+    };
+    let mut mutated = false;
+
+    // Pass 1: Strip older `reasoning_content` (keep latest 1 assistant reasoning block unless emergency).
+    let keep_recent_reasoning = if force_emergency { 0usize } else { 1usize };
+    let reasoning_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            m.get("reasoning_content")
+                .and_then(|r| r.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|_| i)
+        })
+        .collect();
+    let strip_count = reasoning_indices.len().saturating_sub(keep_recent_reasoning);
+    for &idx in reasoning_indices.iter().take(strip_count) {
+        if let Some(obj) = messages[idx].as_object_mut() {
+            obj.remove("reasoning_content");
+            mutated = true;
+        }
+    }
+    est = estimate_request_tokens(messages, tools);
+    if est <= target {
+        return mutated;
+    }
+
+    // Pass 2: Compact older `role == "tool"` outputs from oldest forward, leaving newest tools verbatim.
+    let keep_recent_tools = if force_emergency { 2usize } else { 6usize };
+    let (head_c, tail_c) = if force_emergency { (220, 140) } else { (360, 220) };
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            (m.get("role").and_then(|r| r.as_str()) == Some("tool")).then_some(i)
+        })
+        .collect();
+    let compactable_tools = tool_indices.len().saturating_sub(keep_recent_tools);
+    for &idx in tool_indices.iter().take(compactable_tools) {
+        let mut did_one = false;
+        if let Some(s) = messages[idx].get("content").and_then(|c| c.as_str()) {
+            if let Some(short) = compact_tool_text_block(s, head_c, tail_c) {
+                messages[idx]["content"] = Value::String(short);
+                did_one = true;
+            }
+        } else if let Some(parts) = messages[idx]
+            .get_mut("content")
+            .and_then(|c| c.as_array_mut())
+        {
+            for p in parts.iter_mut() {
+                if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(s) = p.get("text").and_then(|t| t.as_str()) {
+                        if let Some(short) = compact_tool_text_block(s, head_c, tail_c) {
+                            p["text"] = Value::String(short);
+                            did_one = true;
+                        }
+                    }
+                }
+            }
+        }
+        if did_one {
+            mutated = true;
+            est = estimate_request_tokens(messages, tools);
+            if est <= target {
+                return true;
+            }
+        }
+    }
+
+    // Pass 3: Compact oversized older assistant `tool_calls[].function.arguments` (e.g. old 10 KB write_file payloads),
+    // keeping `path`/`url`/`query` intact and preserving valid JSON for llama-server's Jinja template.
+    let keep_tail_msgs = if force_emergency { 4usize } else { 8usize };
+    let msg_cutoff = messages.len().saturating_sub(keep_tail_msgs);
+    for idx in 1..msg_cutoff {
+        if messages[idx].get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        let mut changed_msg = false;
+        if let Some(tcs) = messages[idx]
+            .get_mut("tool_calls")
+            .and_then(|x| x.as_array_mut())
+        {
+            for tc in tcs.iter_mut() {
+                if let Some(args_str) = tc
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|a| a.as_str())
+                {
+                    if let Some(compacted) = compact_tool_args_json(args_str, 180) {
+                        tc["function"]["arguments"] = Value::String(compacted);
+                        changed_msg = true;
+                    }
+                }
+            }
+        }
+        if changed_msg {
+            mutated = true;
+            est = estimate_request_tokens(messages, tools);
+            if est <= target {
+                return true;
+            }
+        }
+    }
+
+    // Pass 4: If still over target (e.g. marathon 200-turn prose history), trim older long assistant replies.
+    for idx in 1..msg_cutoff {
+        if messages[idx].get("role").and_then(|r| r.as_str()) != Some("assistant") {
+            continue;
+        }
+        let replacement = messages[idx]
+            .get("content")
+            .and_then(|c| c.as_str())
+            .filter(|txt| {
+                txt.chars().count() > 2200
+                    && !txt.contains("chars omitted — showing head + tail]")
+            })
+            .map(|txt| clip_head_tail(txt, 750, 550));
+        if let Some(clipped) = replacement {
+            messages[idx]["content"] = Value::String(clipped);
+            mutated = true;
+            est = estimate_request_tokens(messages, tools);
+            if est <= target {
+                return true;
+            }
+        }
+    }
+
+    // Pass 5: Adaptive tail tightening when recent steps themselves carry multiple huge 16 KB payloads:
+    // tighten down to preserving only the immediate latest tool call + result verbatim until `est <= target`.
+    if est > target {
+        let tight_cutoff = messages.len().saturating_sub(2);
+        for idx in 1..tight_cutoff {
+            let role = messages[idx].get("role").and_then(|r| r.as_str()).unwrap_or("");
+            let mut changed_here = false;
+            if role == "tool" {
+                if let Some(s) = messages[idx].get("content").and_then(|c| c.as_str()) {
+                    if let Some(short) = compact_tool_text_block(s, 240, 140) {
+                        messages[idx]["content"] = Value::String(short);
+                        changed_here = true;
+                    }
+                }
+            } else if role == "assistant" {
+                if let Some(obj) = messages[idx].as_object_mut() {
+                    if obj.remove("reasoning_content").is_some() {
+                        changed_here = true;
+                    }
+                }
+                if let Some(tcs) = messages[idx]
+                    .get_mut("tool_calls")
+                    .and_then(|x| x.as_array_mut())
+                {
+                    for tc in tcs.iter_mut() {
+                        if let Some(args_str) = tc
+                            .get("function")
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(|a| a.as_str())
+                        {
+                            if let Some(compacted) = compact_tool_args_json(args_str, 160) {
+                                tc["function"]["arguments"] = Value::String(compacted);
+                                changed_here = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if changed_here {
+                mutated = true;
+                est = estimate_request_tokens(messages, tools);
+                if est <= target {
+                    return true;
+                }
+            }
+        }
+    }
+
+    mutated
+}
+
+fn context_budget_for_model(cfg: &JacConfig, model_id: &str, is_strata: bool, is_strata_http: bool) -> (usize, usize) {
+    if is_strata_http {
+        let mut ctx_toks = 65_536usize;
+        let raw_p = model_id.strip_prefix("local:").unwrap_or(model_id);
+        if raw_p.to_ascii_lowercase().ends_with(".json") {
+            if let Ok(txt) = std::fs::read_to_string(raw_p) {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if let Some(c) = v
+                        .get("context_size")
+                        .or_else(|| v.get("ctx_size"))
+                        .and_then(|x| x.as_u64())
+                    {
+                        ctx_toks = (c as usize).clamp(16_384, 262_144);
+                    }
+                }
+            }
+        }
+        ((ctx_toks * 66) / 100, (ctx_toks * 45) / 100)
+    } else if is_strata {
+        let ctx_toks = cfg.strata_context.clamp(32_768, 262_144);
+        ((ctx_toks * 68) / 100, (ctx_toks * 48) / 100)
+    } else if model_id.starts_with("lmstudio:")
+        || model_id.starts_with("mlx:")
+        || model_id.starts_with("ollama:")
+    {
+        (42_000, 28_000)
+    } else {
+        (110_000, 76_000)
+    }
 }
 
 fn prune_old_images(messages: &mut [Value], keep_latest: usize) {
@@ -4717,11 +5093,17 @@ async fn run_turn(
     }
     let mcp_summary = mcp.server_summary().await;
 
-    let mut empty_nudges = 0;
+    let max_steps = cfg.max_tool_steps.clamp(8, 512);
+    let (high_water_toks, low_water_toks) =
+        context_budget_for_model(&cfg, &model_id, is_strata, is_strata_http);
+    let mut empty_nudges = 0usize;
+    let mut trunc_nudges = 0usize;
+    let mut force_compact_next = false;
     let mut last_call_key: Option<(String, String)> = None;
     let mut consecutive_dup_iters: usize = 0;
+    let mut consecutive_parse_err_iters: usize = 0;
 
-    for _iter in 0..48 {
+    for step_idx in 0..max_steps {
         if abort.load(Ordering::Acquire) {
             break;
         }
@@ -4753,16 +5135,40 @@ async fn run_turn(
             })
             .collect();
 
+        let is_wrapup_step = (step_idx + 1 >= max_steps && step_idx > 0)
+            || consecutive_parse_err_iters >= 3;
+        if is_wrapup_step
+            && convo
+                .last()
+                .and_then(|m| m.get("role"))
+                .and_then(|r| r.as_str())
+                == Some("tool")
+        {
+            convo.push(json!({
+                "role": "user",
+                "content": "[System wrap-up notice: tool-step limit reached for this turn. Summarize clearly what you completed, current files/state on disk, and the exact next step.]"
+            }));
+        }
+
         let mut turn_thinking = String::new();
         let mut turn_text = String::new();
         let mut turn_calls: Vec<(String, String, String)> = Vec::new();
-        let turn_tools = if empty_nudges > 0 || consecutive_dup_iters >= 2 {
+        let turn_tools = if is_wrapup_step || empty_nudges > 0 || consecutive_dup_iters >= 2 {
             Vec::new()
         } else {
             oa_tools
         };
 
-        let step_res: Result<()> = if is_strata_http {
+        compact_convo_for_context_budget(
+            &mut convo,
+            &turn_tools,
+            high_water_toks,
+            low_water_toks,
+            force_compact_next,
+        );
+        force_compact_next = false;
+
+        let step_res: Result<bool> = if is_strata_http {
             let cfg_path = PathBuf::from(model_id.strip_prefix("local:").unwrap_or(&model_id));
             let launch_info: Result<(u16, String, bool, bool, Option<Vec<String>>)> = {
                 let mut guard = strata_http.lock().await;
@@ -5025,7 +5431,7 @@ async fn run_turn(
                         turn_thinking = th;
                         turn_text = t;
                         turn_calls = c;
-                        Ok(())
+                        Ok(false)
                     }
                     Ok(Err(e)) => Err(e),
                     Err(e) => Err(anyhow!("Strata worker join error: {e}")),
@@ -5107,9 +5513,16 @@ async fn run_turn(
             }
         };
 
-        if let Err(e) = step_res {
-            emit(&tx, &wake, UiEvent::StreamError(e.to_string()));
-            break;
+        let was_truncated = match step_res {
+            Ok(trunc) => trunc,
+            Err(e) => {
+                emit(&tx, &wake, UiEvent::StreamError(e.to_string()));
+                break;
+            }
+        };
+
+        if was_truncated {
+            force_compact_next = true;
         }
 
         if abort.load(Ordering::Acquire) {
@@ -5120,13 +5533,23 @@ async fn run_turn(
         }
 
         if turn_calls.is_empty() {
-            if turn_text.trim().is_empty() && empty_nudges < 1 && !abort.load(Ordering::Acquire) {
-                empty_nudges += 1;
-                convo.push(json!({
-                    "role": "user",
-                    "content": "Your previous turn produced no visible reply or tool call. Answer the user directly now."
-                }));
-                continue;
+            if turn_text.trim().is_empty() && !abort.load(Ordering::Acquire) {
+                if was_truncated && trunc_nudges < 2 {
+                    trunc_nudges += 1;
+                    convo.push(json!({
+                        "role": "user",
+                        "content": "[System notice: your previous step hit the context token ceiling before completing its output. Older tool history has now been compacted to free KV headroom — proceed concisely with your next action or direct answer.]"
+                    }));
+                    continue;
+                }
+                if empty_nudges < 1 {
+                    empty_nudges += 1;
+                    convo.push(json!({
+                        "role": "user",
+                        "content": "Your previous turn produced no visible reply or tool call. Answer the user directly now."
+                    }));
+                    continue;
+                }
             }
             convo.push(json!({ "role": "assistant", "content": turn_text }));
             break;
@@ -5173,6 +5596,7 @@ async fn run_turn(
 
         let mut followup_vision_parts: Vec<Value> = Vec::new();
         let mut all_dups_this_iter = !parsed_calls.is_empty();
+        let mut all_parse_errs_this_iter = !parsed_calls.is_empty();
         for (id, name, raw_args, parsed_res) in parsed_calls {
             if abort.load(Ordering::Acquire) {
                 convo.push(json!({
@@ -5185,7 +5609,10 @@ async fn run_turn(
             }
 
             let (args_val, args_canonical, parse_err_opt) = match parsed_res {
-                Ok((val, canon)) => (val, canon, None),
+                Ok((val, canon)) => {
+                    all_parse_errs_this_iter = false;
+                    (val, canon, None)
+                }
                 Err(err_msg) => (json!({}), "{}".to_string(), Some(err_msg)),
             };
 
@@ -5203,13 +5630,27 @@ async fn run_turn(
 
             let (raw_out, is_err, tool_imgs) = if let Some(perr) = parse_err_opt {
                 all_dups_this_iter = false;
-                (
-                    format!(
-                        "Malformed JSON arguments for tool `{name}` ({perr}). Retry with a valid JSON object."
-                    ),
-                    true,
-                    Vec::new(),
-                )
+                let likely_truncated = was_truncated
+                    || perr.contains("EOF while parsing")
+                    || perr.contains("unexpected end");
+                if likely_truncated {
+                    force_compact_next = true;
+                    (
+                        format!(
+                            "Tool call `{name}` was truncated mid-output because generation hit the output/context token ceiling ({perr}). Older tool history will be compacted automatically — retry `{name}` now, pass `path` FIRST before `content`, and write large files in smaller modular chunks."
+                        ),
+                        true,
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Could not parse arguments for tool `{name}` ({perr}). Retry `{name}` ensuring every required parameter is complete and properly closed (for `jac__write_file` / `jac__edit_file`, pass `path` first)."
+                        ),
+                        true,
+                        Vec::new(),
+                    )
+                }
             } else if permission == PermissionMode::Plan && is_mutating_tool(&name, &args_val) {
                 all_dups_this_iter = false;
                 (
@@ -5317,6 +5758,11 @@ async fn run_turn(
         } else {
             consecutive_dup_iters = 0;
         }
+        if all_parse_errs_this_iter {
+            consecutive_parse_err_iters += 1;
+        } else {
+            consecutive_parse_err_iters = 0;
+        }
     }
 
     // Never leave conversation history ending on a dangling role:"tool" message
@@ -5366,7 +5812,7 @@ async fn stream_openai_compat(
     out_text: &mut String,
     out_calls: &mut Vec<(String, String, String)>,
     effort_target: EffortTarget<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut body = json!({
         "model": model,
         "messages": messages,
@@ -5421,7 +5867,7 @@ async fn stream_openai_compat(
     }
     let resp = tokio::select! {
         biased;
-        _ = wait_abort(abort) => return Ok(()),
+        _ = wait_abort(abort) => return Ok(false),
         r = req.send() => r?,
     };
     if !resp.status().is_success() {
@@ -5441,6 +5887,7 @@ async fn stream_openai_compat(
     let mut delta_chunks: usize = 0;
     let mut server_tok_s: Option<f32> = None;
     let mut completion_tokens: Option<u64> = None;
+    let mut hit_length_limit = false;
     let mut aborted = false;
 
     let process_line = |line: &str,
@@ -5449,6 +5896,7 @@ async fn stream_openai_compat(
                             delta_chunks: &mut usize,
                             server_tok_s: &mut Option<f32>,
                             completion_tokens: &mut Option<u64>,
+                            hit_length_limit: &mut bool,
                             out_thinking: &mut String,
                             out_text: &mut String,
                             partial_calls: &mut std::collections::BTreeMap<usize, (String, String, String)>,
@@ -5505,11 +5953,20 @@ async fn stream_openai_compat(
                 .unwrap_or_else(|| err.to_string());
             return Err(anyhow!("Stream error: {msg}"));
         }
-        let Some(delta) = v
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("delta"))
-        else {
+        if v.get("truncated").and_then(|x| x.as_bool()) == Some(true)
+            || v.get("stop_type").and_then(|x| x.as_str()) == Some("limit")
+        {
+            *hit_length_limit = true;
+        }
+        let Some(choice0) = v.get("choices").and_then(|c| c.get(0)) else {
+            return Ok(());
+        };
+        if let Some(fr) = choice0.get("finish_reason").and_then(|x| x.as_str()) {
+            if fr == "length" || fr == "max_tokens" {
+                *hit_length_limit = true;
+            }
+        }
+        let Some(delta) = choice0.get("delta") else {
             return Ok(());
         };
         if let Some(r) = delta
@@ -5622,6 +6079,7 @@ async fn stream_openai_compat(
                 &mut delta_chunks,
                 &mut server_tok_s,
                 &mut completion_tokens,
+                &mut hit_length_limit,
                 out_thinking,
                 out_text,
                 &mut partial_calls,
@@ -5640,6 +6098,7 @@ async fn stream_openai_compat(
                 &mut delta_chunks,
                 &mut server_tok_s,
                 &mut completion_tokens,
+                &mut hit_length_limit,
                 out_thinking,
                 out_text,
                 &mut partial_calls,
@@ -5655,7 +6114,7 @@ async fn stream_openai_compat(
 
     // Bail immediately on abort BEFORE flushing partial_calls so half-streamed tools never run
     if aborted || abort.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
 
     let local_effort_label = match effort_target {
@@ -5688,7 +6147,7 @@ async fn stream_openai_compat(
             out_calls.push(tc);
         }
     }
-    Ok(())
+    Ok(hit_length_limit)
 }
 
 #[cfg(test)]
@@ -5785,5 +6244,84 @@ mod tests {
         let tks = infer_history_toolkits(&convo);
         assert_eq!(tks, vec!["pcb".to_string(), "social-yt".to_string()]);
         assert!(infer_history_toolkits(&[json!({"role": "user", "content": "fresh"})]).is_empty());
+    }
+
+    #[test]
+    fn resolve_path_trims_atem_whitespace_and_expands_tilde() {
+        let p = resolve_path("/tmp/work", "\n  /home/blackmamba/extract_dub_assets.sh \n");
+        assert_eq!(p, PathBuf::from("/home/blackmamba/extract_dub_assets.sh"));
+
+        let rel = resolve_path("/tmp/work", "  scripts/dub.py\n");
+        assert_eq!(rel, PathBuf::from("/tmp/work/scripts/dub.py"));
+
+        if let Some(home) = dirs::home_dir() {
+            let tilde = resolve_path("/tmp/work", "  ~/Downloads/test.py ");
+            assert_eq!(tilde, home.join("Downloads/test.py"));
+        }
+    }
+
+    #[test]
+    fn summarize_tool_call_collapses_multiline_atem_params() {
+        let sum = summarize_tool_call(
+            "jac__run_shell",
+            &json!({"command": "\n  ffmpeg -i ep01.mkv -vn ep01.wav\n  ls -la\n"}),
+        );
+        assert_eq!(sum, "ffmpeg -i ep01.mkv -vn ep01.wav");
+    }
+
+    #[test]
+    fn compact_convo_hysteresis_preserves_cache_below_high_water_and_frees_kv_above() {
+        let mut convo = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "dub saiki k"}),
+        ];
+        // Under high_water: zero mutations for 100% KV prefix cache reuse
+        let snap = convo.clone();
+        assert!(!compact_convo_for_context_budget(&mut convo, &[], 5000, 3000, false));
+        assert_eq!(convo, snap);
+
+        // Push 12 large tool steps + reasoning blocks + large write_file payload
+        let big_out = "line of shell output 0123456789abcdef\n".repeat(300);
+        let big_code = "def synth_line(idx):\n    return idx * 2\n".repeat(250);
+        for i in 0..12 {
+            let args_str = serde_json::to_string(&json!({
+                "path": format!("/tmp/dub_{i}.py"),
+                "content": big_code,
+            }))
+            .unwrap();
+            convo.push(json!({
+                "role": "assistant",
+                "content": null,
+                "reasoning_content": "thinking deeply ".repeat(200),
+                "tool_calls": [{
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": { "name": "jac__write_file", "arguments": args_str }
+                }]
+            }));
+            convo.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "name": "jac__run_shell",
+                "content": big_out,
+            }));
+        }
+        let before = estimate_request_tokens(&convo, &[]);
+        assert!(before > 40_000, "expected >40K tokens before compaction, got {before}");
+
+        assert!(compact_convo_for_context_budget(&mut convo, &[], 35_000, 20_000, false));
+        let after = estimate_request_tokens(&convo, &[]);
+        assert!(after <= 20_000, "expected <=20K tokens after compaction, got {after}");
+
+        // Verify older tool_calls arguments remained valid JSON and kept `path`
+        let first_asst_args = convo[2]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        let parsed_args: Value = serde_json::from_str(first_asst_args).unwrap();
+        assert_eq!(parsed_args["path"], "/tmp/dub_0.py");
+
+        // Verify newest tool result was kept intact verbatim
+        let newest_tool = convo.last().unwrap()["content"].as_str().unwrap();
+        assert!(!newest_tool.contains("[compacted earlier tool output"));
     }
 }

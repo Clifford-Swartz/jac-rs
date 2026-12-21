@@ -777,6 +777,9 @@ pub async fn fetch_url(http: &reqwest::Client, url: &str, max_chars: usize) -> R
     }
 
     let raw_text = String::from_utf8_lossy(&buf);
+    let raw_has_cf_marker = raw_text.contains("__cf_chl_opt")
+        || raw_text.contains("cf-browser-verification")
+        || raw_text.contains("Enable JavaScript and cookies to continue");
     let is_json = content_type.contains("application/json") || content_type.contains("+json");
     let is_html = content_type.contains("text/html")
         || content_type.contains("application/xhtml")
@@ -800,7 +803,7 @@ pub async fn fetch_url(http: &reqwest::Client, url: &str, max_chars: usize) -> R
     };
 
     let mut header = format!("URL: {final_url} (HTTP {status}, {content_type})");
-    if let Some(t) = title_opt {
+    if let Some(ref t) = title_opt {
         header.push_str(&format!("\nTitle: {t}"));
     }
     header.push_str("\n\n");
@@ -815,6 +818,26 @@ pub async fn fetch_url(http: &reqwest::Client, url: &str, max_chars: usize) -> R
         ));
     }
     if !status.is_success() {
+        let code = status.as_u16();
+        if matches!(code, 403 | 429 | 503) {
+            let title_lc = title_opt
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_bot_wall = title_lc.contains("just a moment")
+                || title_lc.contains("attention required")
+                || title_lc.contains("access denied")
+                || raw_has_cf_marker;
+            if is_bot_wall {
+                let host = reqwest::Url::parse(&final_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "this site".to_string());
+                return Err(anyhow!(
+                    "HTTP {status} on {final_url} — {host} returned an interactive bot/Cloudflare challenge page. Do NOT retry other URLs on {host} with `jac__fetch_url`; use `jac__web_search` snippets or fetch an alternative non-gated source instead."
+                ));
+            }
+        }
         return Err(anyhow!("{out}"));
     }
     Ok(out)

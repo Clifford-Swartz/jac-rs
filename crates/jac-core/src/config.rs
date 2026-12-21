@@ -61,6 +61,8 @@ pub struct JacConfig {
     pub strata_custom_persona: String,
     #[serde(default = "default_idle_unload")]
     pub strata_idle_unload_sec: u64,
+    #[serde(default = "default_max_tool_steps")]
+    pub max_tool_steps: usize,
     #[serde(default = "default_true")]
     pub comfy_vram_handoff: bool,
     #[serde(default = "default_comfy_url")]
@@ -120,6 +122,7 @@ fn default_strata_ctx() -> usize { 131072 }
 fn default_effort() -> String { "auto".into() }
 fn default_preset() -> String { "default".into() }
 fn default_idle_unload() -> u64 { 300 }
+fn default_max_tool_steps() -> usize { 128 }
 #[cfg(windows)]
 fn default_true() -> bool { true }
 #[cfg(not(windows))]
@@ -163,6 +166,7 @@ impl Default for JacConfig {
             strata_behavior_preset: default_preset(),
             strata_custom_persona: String::new(),
             strata_idle_unload_sec: default_idle_unload(),
+            max_tool_steps: default_max_tool_steps(),
             comfy_vram_handoff: default_true(),
             comfy_url: default_comfy_url(),
             gpu_auto_tune: default_true(),
@@ -257,6 +261,9 @@ impl JacConfig {
                 Ok(mut cfg) => {
                     if cfg.stock_watchlist.is_empty() {
                         cfg.stock_watchlist = vec!["NVDA".into(), "AMD".into(), "MSFT".into(), "AAPL".into(), "SPY".into()];
+                    }
+                    if cfg.max_tool_steps == 0 {
+                        cfg.max_tool_steps = default_max_tool_steps();
                     }
                     return cfg;
                 }
@@ -408,12 +415,18 @@ pub fn system_prompt_for(cfg: &JacConfig, cwd: &str) -> String {
             )
         })
         .unwrap_or_default();
+    let linux_env_line = if cfg!(target_os = "linux") {
+        "- Linux Python environment: system Python enforces PEP 668 (`pip install` / `pip install --user` is blocked); use Python stdlib, `uv`, `python3 -m venv`, or existing venvs under `~/venvs/`.\n"
+    } else {
+        ""
+    };
     let mut s = format!(
         "You are JAC, a native Rust AI engineering workbench running directly on the user's {os_name} desktop.\n\
          - Active working directory: {cwd}\n\
          {cloud_line}\
+         {linux_env_line}\
          - Tools available: file read/write/edit/list/grep (`jac__read_file`, `jac__write_file`, `jac__edit_file`, `jac__list_dir`, `jac__grep`), web search & URL reader (`jac__web_search`, `jac__fetch_url`), shell execution (`jac__run_shell`), native desktop computer-use (`jac__desktop_observe`, `jac__desktop_act`, `jac__desktop_crop`), `jac__screenshot`, `jac__ui_open_panel`, BM25 chat memory (`jac__recall`), Microchip silicon/PCB/Renode tools, and connected MCP tools.\n\
-         - Code & execution discipline: NEVER use `sed -i` for editing source files — always use `jac__edit_file` (for targeted changes) or `jac__write_file` (which automatically opens/updates the file in JAC's split Code Editor beside Chat). When asked to write a script, demo, or simulation, double-check edge cases (e.g. mutable lists vs tuples, rotating-wall tangential velocity in physics demos), launch or verify it directly instead of passively asking 'Want me to launch it?' unless running it is destructive, and when launching a GUI window detach stdio cleanly ({detach_hint}) so the shell returns immediately.\n\
+         - Code & execution discipline: NEVER use `sed -i` for editing source files — always use `jac__edit_file` (for targeted changes) or `jac__write_file` (which automatically opens/updates the file in JAC's split Code Editor beside Chat). Always pass `path` FIRST (a file path, never a directory) before `content`/`new_text`, and keep single `jac__write_file` payloads modular (for very large files, write a clean initial file and extend via `jac__edit_file` or modular scripts). When asked to write a script, demo, or simulation, double-check edge cases (e.g. mutable lists vs tuples, rotating-wall tangential velocity in physics demos), launch or verify it directly instead of passively asking 'Want me to launch it?' unless running it is destructive, and when launching a GUI window detach stdio cleanly ({detach_hint}) so the shell returns immediately.\n\
          - Computer-use discipline: prefer `jac__run_shell` / file tools / CLI when faster and cleaner than clicking GUI apps. To verify or interact with native GUI windows, call `jac__desktop_observe` for the live accessibility tree + window list + Set-of-Mark `[1][2][3]` screenshot, then act via `jac__desktop_act` (or `jac__desktop_crop` to zoom into dense UI).\n\
          - Be direct, accurate, and verify claims against files or tool output."
     );
