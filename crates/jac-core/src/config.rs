@@ -28,6 +28,80 @@ pub struct McpServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SleepConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_sleep_capture")]
+    pub capture_verified_traces: bool,
+    #[serde(default = "default_sleep_auto_project")]
+    pub auto_project_routing: bool,
+    #[serde(default = "default_sleep_backend")]
+    pub backend: String,
+    #[serde(default = "default_sleep_schedule")]
+    pub schedule_time: String,
+    #[serde(default)]
+    pub nightly_timer_enabled: bool,
+    #[serde(default)]
+    pub active_skill_lora: String,
+    #[serde(default = "default_sleep_skill_scale")]
+    pub skill_lora_scale: f32,
+    #[serde(default)]
+    pub active_user_lora: String,
+    #[serde(default = "default_sleep_user_scale")]
+    pub user_lora_scale: f32,
+    #[serde(default)]
+    pub catalyst_donor_path: String,
+    #[serde(default)]
+    pub hf_base_model: String,
+    #[serde(default = "default_sleep_lora_rank")]
+    pub default_lora_rank: usize,
+    #[serde(default = "default_sleep_hot_vram_mb")]
+    pub max_hot_loras_vram_mb: usize,
+    #[serde(default)]
+    pub lora_mix_overrides: HashMap<String, f32>,
+    #[serde(default = "default_sleep_replay_cap")]
+    pub replay_buffer_cap: usize,
+    #[serde(default = "default_sleep_min_traces")]
+    pub min_traces_to_sleep: usize,
+}
+
+fn default_sleep_capture() -> bool { true }
+fn default_sleep_auto_project() -> bool { true }
+fn default_sleep_backend() -> String { "local_gpu".into() }
+fn default_sleep_schedule() -> String { "03:00".into() }
+fn default_sleep_skill_scale() -> f32 { 1.0 }
+fn default_sleep_user_scale() -> f32 { 0.75 }
+fn default_sleep_lora_rank() -> usize { 32 }
+fn default_sleep_hot_vram_mb() -> usize { 1700 }
+fn default_sleep_replay_cap() -> usize { 512 }
+fn default_sleep_min_traces() -> usize { 16 }
+
+impl Default for SleepConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capture_verified_traces: default_sleep_capture(),
+            auto_project_routing: default_sleep_auto_project(),
+            backend: default_sleep_backend(),
+            schedule_time: default_sleep_schedule(),
+            nightly_timer_enabled: false,
+            active_skill_lora: String::new(),
+            skill_lora_scale: default_sleep_skill_scale(),
+            active_user_lora: String::new(),
+            user_lora_scale: default_sleep_user_scale(),
+            catalyst_donor_path: String::new(),
+            hf_base_model: String::new(),
+            default_lora_rank: default_sleep_lora_rank(),
+            max_hot_loras_vram_mb: default_sleep_hot_vram_mb(),
+            lora_mix_overrides: HashMap::new(),
+            replay_buffer_cap: default_sleep_replay_cap(),
+            min_traces_to_sleep: default_sleep_min_traces(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct JacConfig {
     #[serde(default)]
     pub openrouter_api_key: String,
@@ -103,6 +177,8 @@ pub struct JacConfig {
     pub remote_machine_name: String,
     #[serde(default)]
     pub remote_machine_token: String,
+    #[serde(default)]
+    pub sleep: SleepConfig,
     /// Preserve every other key in ~/.jac/config.json untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -187,6 +263,7 @@ impl Default for JacConfig {
             remote_fallback_url: default_remote_fallback_url(),
             remote_machine_name: default_remote_machine_name(),
             remote_machine_token: String::new(),
+            sleep: SleepConfig::default(),
             extra: Map::new(),
         }
     }
@@ -395,8 +472,8 @@ pub fn system_prompt_for(cfg: &JacConfig, cwd: &str) -> String {
         "macOS (Apple Silicon)"
     } else if cfg!(windows) {
         "Windows"
-    } else if std::path::Path::new("/home/blackmamba").is_dir() {
-        "Linux (Pop!_OS / AMD Radeon RX 7900 XTX ROCm)"
+    } else if std::path::Path::new("/dev/kfd").exists() || std::path::Path::new("/opt/rocm").is_dir() {
+        "Linux (ROCm GPU)"
     } else {
         "Linux"
     };

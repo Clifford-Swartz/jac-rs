@@ -195,6 +195,7 @@ pub struct CadPanel {
     distance: f32,
     target: V3,
     status_msg: String,
+    sculta_code: String,
     sync_tx: Sender<CadSyncMsg>,
     sync_rx: Receiver<CadSyncMsg>,
     syncing: bool,
@@ -205,6 +206,18 @@ impl Default for CadPanel {
         let (sync_tx, sync_rx) = unbounded();
         let parts = sample_assembly();
         let next_id = parts.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        let default_sculta = concat!(
+            "units(\"mm\")\n",
+            "m = 2.0\n",
+            "_hole = cyl(2.6, 12.0)\n",
+            "pinion = gear(12, module=m, h=8.0, bore=4.0, z0=0)\n",
+            "  | mat(\"steel\", color=(0.58, 0.68, 0.82), metallic=0.9, roughness=0.25)\n",
+            "wheel = gear(24, module=m, h=8.0, bore=6.0, z0=0)\n",
+            "  | cut(_hole, at=[(13*cos(2*pi*i/6), 13*sin(2*pi*i/6), 4) for i in range(6)])\n",
+            "  | rot(0, 0, 180/24) | move(36.0, 0, 0)\n",
+            "  | mat(\"brass\", color=(0.86, 0.68, 0.28), metallic=0.88, roughness=0.28)\n",
+        )
+        .to_string();
         Self {
             parts,
             next_id,
@@ -217,6 +230,7 @@ impl Default for CadPanel {
             distance: 155.0,
             target: V3::new(0.0, 14.0, 0.0),
             status_msg: "3D CAD ready · Drag: orbit · Shift/Mid: pan · Wheel: zoom".into(),
+            sculta_code: default_sculta,
             sync_tx,
             sync_rx,
             syncing: false,
@@ -490,12 +504,16 @@ impl CadPanel {
 
     fn import_stl_or_obj(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("3D Mesh (STL, OBJ)", &["stl", "obj"])
+            .add_filter("3D Mesh (GLB, STL, OBJ)", &["glb", "stl", "obj"])
             .pick_file()
         else {
             return;
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        self.load_mesh_path(&path, false);
+    }
+
+    fn load_mesh_path(&mut self, path: &std::path::Path, replace_scene: bool) {
+        let Ok(bytes) = std::fs::read(path) else {
             self.status_msg = "Failed to read mesh file".into();
             return;
         };
@@ -504,6 +522,48 @@ impl CadPanel {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_lowercase();
+        if ext == "glb" {
+            match parse_glb_parts(&bytes) {
+                Ok(glb_parts) if !glb_parts.is_empty() => {
+                    if replace_scene {
+                        self.parts.clear();
+                    }
+                    let mut total_tris = 0usize;
+                    let mut first_id = None;
+                    for (pname, color, verts, tris) in glb_parts {
+                        let id = self.alloc_id();
+                        if first_id.is_none() {
+                            first_id = Some(id);
+                        }
+                        total_tris += tris.len();
+                        self.parts.push(CadPart {
+                            id,
+                            name: pname,
+                            pos: V3::ZERO,
+                            rot_deg: V3::ZERO,
+                            scale: V3::ONE,
+                            color,
+                            visible: true,
+                            vertices: verts,
+                            triangles: tris,
+                            mesh_rev: 0,
+                            cached_metrics: None,
+                        });
+                    }
+                    self.selected_id = first_id;
+                    self.auto_frame_scene();
+                    self.status_msg = format!(
+                        "Loaded {} part(s) ({} tris) from {}",
+                        self.parts.len(),
+                        total_tris,
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                }
+                Ok(_) => self.status_msg = "GLB contained 0 mesh parts".into(),
+                Err(e) => self.status_msg = format!("GLB import failed: {e}"),
+            }
+            return;
+        }
         let parsed = if ext == "obj" {
             parse_obj(&String::from_utf8_lossy(&bytes))
         } else {
@@ -511,7 +571,9 @@ impl CadPanel {
         };
         match parsed {
             Ok((mut verts, tris)) if !tris.is_empty() => {
-                // Center mesh on origin and normalize if tiny/huge
+                if replace_scene {
+                    self.parts.clear();
+                }
                 let mut mn = V3::new(f32::MAX, f32::MAX, f32::MAX);
                 let mut mx = V3::new(f32::MIN, f32::MIN, f32::MIN);
                 for &v in &verts {
@@ -554,6 +616,112 @@ impl CadPanel {
             }
             Ok(_) => self.status_msg = "Mesh contained 0 triangles".into(),
             Err(e) => self.status_msg = format!("Import failed: {e}"),
+        }
+    }
+
+    fn auto_frame_scene(&mut self) {
+        let mut mn = V3::new(f32::MAX, f32::MAX, f32::MAX);
+        let mut mx = V3::new(f32::MIN, f32::MIN, f32::MIN);
+        let mut any = false;
+        for part in &self.parts {
+            if !part.visible || part.vertices.is_empty() {
+                continue;
+            }
+            let (pmn, pmx) = part.world_bounds();
+            mn.x = mn.x.min(pmn.x);
+            mn.y = mn.y.min(pmn.y);
+            mn.z = mn.z.min(pmn.z);
+            mx.x = mx.x.max(pmx.x);
+            mx.y = mx.y.max(pmx.y);
+            mx.z = mx.z.max(pmx.z);
+            any = true;
+        }
+        if any {
+            self.target = mn.add(mx).scale(0.5);
+            let span = mx.sub(mn).len().max(12.0);
+            self.distance = (span * 1.85).clamp(25.0, 850.0);
+        }
+    }
+
+    fn find_sculta_bin() -> Option<std::path::PathBuf> {
+        let bin_name = if cfg!(windows) { "sculta.exe" } else { "sculta" };
+        let home_cand = jac_core::config::jac_home_dir().join("bin").join(bin_name);
+        if home_cand.is_file() {
+            return Some(home_cand);
+        }
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join(bin_name))
+                .find(|p| p.is_file())
+        })
+    }
+
+    fn eval_sculta_live(&mut self, export_ext: Option<&str>) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let Some(sculta_bin) = Self::find_sculta_bin() else {
+            self.status_msg = "sculta not found in ~/.jac/bin/".into();
+            return;
+        };
+        let out_dir = jac_core::config::jac_home_dir().join("cad_out");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let target_path = if let Some(ext) = export_ext {
+            let Some(p) = rfd::FileDialog::new()
+                .set_directory(&out_dir)
+                .set_file_name(format!("sculta_part.{ext}"))
+                .add_filter(ext.to_uppercase(), &[ext])
+                .save_file()
+            else {
+                return;
+            };
+            p
+        } else {
+            out_dir.join("jac_live_preview.glb")
+        };
+
+        let t0 = std::time::Instant::now();
+        let mut child = match Command::new(&sculta_bin)
+            .args(["eval", "--strict", "--scene", "--out"])
+            .arg(&target_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.status_msg = format!("Failed running sculta: {e}");
+                return;
+            }
+        };
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(self.sculta_code.as_bytes());
+        }
+        match child.wait_with_output() {
+            Ok(out) if out.status.success() => {
+                let ms = t0.elapsed().as_secs_f32() * 1000.0;
+                if export_ext.is_some() {
+                    self.status_msg = format!(
+                        "Exported {} in {:.1} ms (WT=ok)",
+                        target_path.file_name().unwrap_or_default().to_string_lossy(),
+                        ms
+                    );
+                } else {
+                    self.load_mesh_path(&target_path, true);
+                    let first_line = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .unwrap_or("WT=ok")
+                        .to_string();
+                    self.status_msg = format!("Sculta {first_line} ({ms:.1} ms total)");
+                }
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let fb = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                self.status_msg = if !err.is_empty() { err } else { fb };
+            }
+            Err(e) => self.status_msg = format!("Sculta wait error: {e}"),
         }
     }
 
@@ -684,7 +852,25 @@ impl CadPanel {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("3D CAD").strong().color(pal.accent).size(12.0));
                     ui.separator();
-                    if ui.button("Import STL/OBJ").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("⚡ Eval Sculta").strong().color(Color32::WHITE).size(11.5),
+                            )
+                            .fill(pal.accent),
+                        )
+                        .clicked()
+                    {
+                        self.eval_sculta_live(None);
+                    }
+                    if ui.button("Export STEP").clicked() {
+                        self.eval_sculta_live(Some("step"));
+                    }
+                    if ui.button("Export 3MF").clicked() {
+                        self.eval_sculta_live(Some("3mf"));
+                    }
+                    ui.separator();
+                    if ui.button("Import GLB/STL/OBJ").clicked() {
                         self.import_stl_or_obj();
                     }
                     if ui.button("Export ASCII STL").clicked() {
@@ -1220,12 +1406,207 @@ impl CadPanel {
                             }
                         }
                     });
+                } else {
+                    ui.label(RichText::new("Select a part to inspect transforms.").size(11.0).color(pal.dim));
                 }
             } else {
                 ui.label(RichText::new("Select a part to inspect transforms.").size(11.0).color(pal.dim));
             }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("SCULTA-PIPE B-REP").size(10.5).strong().color(pal.accent));
+                if ui.small_button("⚡ Eval").clicked() {
+                    self.eval_sculta_live(None);
+                }
+            });
+            ui.add_space(3.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.sculta_code)
+                    .code_editor()
+                    .desired_rows(9)
+                    .desired_width(f32::INFINITY),
+            );
         });
     }
+}
+
+fn parse_glb_parts(bytes: &[u8]) -> Result<Vec<(String, [u8; 3], Vec<V3>, Vec<[usize; 3]>)>, String> {
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err("Invalid GLB magic header".into());
+    }
+    let mut off = 12usize;
+    let mut gltf_val: Option<serde_json::Value> = None;
+    let mut bin_slice: &[u8] = &[];
+    while off + 8 <= bytes.len() {
+        let clen = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+        let ctype = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
+        off += 8;
+        if off + clen > bytes.len() {
+            break;
+        }
+        let chunk = &bytes[off..off + clen];
+        off += clen;
+        if ctype == 0x4E4F534A {
+            gltf_val = serde_json::from_slice(chunk).ok();
+        } else if ctype == 0x004E4942 {
+            bin_slice = chunk;
+        }
+    }
+    let gltf = gltf_val.ok_or_else(|| "Missing GLB JSON chunk".to_string())?;
+    let accessors = gltf.get("accessors").and_then(|x| x.as_array()).ok_or("No accessors")?;
+    let bviews = gltf.get("bufferViews").and_then(|x| x.as_array()).ok_or("No bufferViews")?;
+    let meshes = gltf.get("meshes").and_then(|x| x.as_array()).ok_or("No meshes")?;
+    let materials = gltf.get("materials").and_then(|x| x.as_array());
+    let nodes = gltf.get("nodes").and_then(|x| x.as_array());
+
+    let read_vec3 = |acc_idx: usize| -> Option<Vec<[f32; 3]>> {
+        let acc = accessors.get(acc_idx)?;
+        if acc.get("componentType")?.as_u64()? != 5126 || acc.get("type")?.as_str()? != "VEC3" {
+            return None;
+        }
+        let count = acc.get("count")?.as_u64()? as usize;
+        let bv = bviews.get(acc.get("bufferView")?.as_u64()? as usize)?;
+        let base = (bv.get("byteOffset").and_then(|x| x.as_u64()).unwrap_or(0)
+            + acc.get("byteOffset").and_then(|x| x.as_u64()).unwrap_or(0)) as usize;
+        let stride = bv.get("byteStride").and_then(|x| x.as_u64()).unwrap_or(12) as usize;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let p = base + i * stride;
+            if p + 12 > bin_slice.len() {
+                break;
+            }
+            let x = f32::from_le_bytes([bin_slice[p], bin_slice[p + 1], bin_slice[p + 2], bin_slice[p + 3]]);
+            let y = f32::from_le_bytes([bin_slice[p + 4], bin_slice[p + 5], bin_slice[p + 6], bin_slice[p + 7]]);
+            let z = f32::from_le_bytes([bin_slice[p + 8], bin_slice[p + 9], bin_slice[p + 10], bin_slice[p + 11]]);
+            out.push([x, y, z]);
+        }
+        Some(out)
+    };
+
+    let read_indices = |acc_idx: usize| -> Option<Vec<usize>> {
+        let acc = accessors.get(acc_idx)?;
+        let ctype = acc.get("componentType")?.as_u64()?;
+        let count = acc.get("count")?.as_u64()? as usize;
+        let bv = bviews.get(acc.get("bufferView")?.as_u64()? as usize)?;
+        let base = (bv.get("byteOffset").and_then(|x| x.as_u64()).unwrap_or(0)
+            + acc.get("byteOffset").and_then(|x| x.as_u64()).unwrap_or(0)) as usize;
+        let elem_sz = match ctype {
+            5121 => 1usize,
+            5123 => 2usize,
+            5125 => 4usize,
+            _ => return None,
+        };
+        let stride = bv.get("byteStride").and_then(|x| x.as_u64()).unwrap_or(elem_sz as u64) as usize;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let p = base + i * stride;
+            if p + elem_sz > bin_slice.len() {
+                break;
+            }
+            let idx = match ctype {
+                5121 => bin_slice[p] as usize,
+                5123 => u16::from_le_bytes([bin_slice[p], bin_slice[p + 1]]) as usize,
+                _ => u32::from_le_bytes([bin_slice[p], bin_slice[p + 1], bin_slice[p + 2], bin_slice[p + 3]]) as usize,
+            };
+            out.push(idx);
+        }
+        Some(out)
+    };
+
+    let mut out_parts = Vec::new();
+    let iter_len = nodes.map_or(meshes.len(), |n| n.len());
+    for i in 0..iter_len {
+        let (mesh_idx, part_name, tx) = if let Some(nds) = nodes {
+            let nd = &nds[i];
+            let Some(mi) = nd.get("mesh").and_then(|x| x.as_u64()) else { continue; };
+            let name = nd
+                .get("name")
+                .and_then(|x| x.as_str())
+                .or_else(|| meshes.get(mi as usize).and_then(|m| m.get("name")).and_then(|x| x.as_str()))
+                .unwrap_or("Part")
+                .to_string();
+            let tr = nd
+                .get("translation")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    [
+                        a.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                        a.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                        a.get(2).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    ]
+                })
+                .unwrap_or([0.0, 0.0, 0.0]);
+            (mi as usize, name, tr)
+        } else {
+            let name = meshes[i].get("name").and_then(|x| x.as_str()).unwrap_or("Part").to_string();
+            (i, name, [0.0, 0.0, 0.0])
+        };
+        let Some(mesh) = meshes.get(mesh_idx) else { continue; };
+        let Some(prims) = mesh.get("primitives").and_then(|x| x.as_array()) else { continue; };
+        for (pi, prim) in prims.iter().enumerate() {
+            let Some(pos_idx) = prim.pointer("/attributes/POSITION").and_then(|x| x.as_u64()) else { continue; };
+            let Some(raw_pos) = read_vec3(pos_idx as usize) else { continue; };
+            // Convert glTF/Sculta coordinates into CadPanel Y-up mm coordinates
+            let mut verts: Vec<V3> = raw_pos
+                .into_iter()
+                .map(|p| V3::new(p[0] + tx[0], p[1] + tx[1], p[2] + tx[2]))
+                .collect();
+            let mut mn = V3::new(f32::MAX, f32::MAX, f32::MAX);
+            let mut mx = V3::new(f32::MIN, f32::MIN, f32::MIN);
+            for &v in &verts {
+                mn.x = mn.x.min(v.x);
+                mn.y = mn.y.min(v.y);
+                mn.z = mn.z.min(v.z);
+                mx.x = mx.x.max(v.x);
+                mx.y = mx.y.max(v.y);
+                mx.z = mx.z.max(v.z);
+            }
+            let max_dim = mx.sub(mn).x.max(mx.sub(mn).y).max(mx.sub(mn).z);
+            if max_dim > 0.0 && max_dim < 1.5 {
+                // Convert meters -> mm automatically when small unitless/meter GLB is loaded
+                for v in &mut verts {
+                    *v = v.scale(1000.0);
+                }
+            }
+            let indices = prim
+                .get("indices")
+                .and_then(|x| x.as_u64())
+                .and_then(|id| read_indices(id as usize))
+                .unwrap_or_else(|| (0..verts.len()).collect());
+            let mut tris = Vec::with_capacity(indices.len() / 3);
+            for tri in indices.chunks_exact(3) {
+                tris.push([tri[0], tri[1], tri[2]]);
+            }
+            let mut rgb = [110u8, 168, 238];
+            if let (Some(mats), Some(mi)) = (materials, prim.get("material").and_then(|x| x.as_u64())) {
+                if let Some(bf) = mats
+                    .get(mi as usize)
+                    .and_then(|m| m.pointer("/pbrMetallicRoughness/baseColorFactor"))
+                    .and_then(|x| x.as_array())
+                {
+                    if bf.len() >= 3 {
+                        rgb = [
+                            (bf[0].as_f64().unwrap_or(0.5) * 255.0).clamp(0.0, 255.0) as u8,
+                            (bf[1].as_f64().unwrap_or(0.65) * 255.0).clamp(0.0, 255.0) as u8,
+                            (bf[2].as_f64().unwrap_or(0.85) * 255.0).clamp(0.0, 255.0) as u8,
+                        ];
+                    }
+                }
+            }
+            let label = if prims.len() > 1 {
+                format!("{part_name} #{}", pi + 1)
+            } else {
+                part_name.clone()
+            };
+            if !tris.is_empty() {
+                out_parts.push((label, rgb, verts, tris));
+            }
+        }
+    }
+    Ok(out_parts)
 }
 
 fn point_in_tri(p: Pos2, a: Pos2, b: Pos2, c: Pos2) -> bool {

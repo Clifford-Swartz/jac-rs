@@ -18,7 +18,10 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{
@@ -37,6 +40,14 @@ pub struct RelayLiveStatus {
 }
 
 static RELAY_STATUS: OnceLock<RwLock<RelayLiveStatus>> = OnceLock::new();
+static ACTIVE_SHELL_ABORTS: OnceLock<
+    parking_lot::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>,
+> = OnceLock::new();
+
+fn shell_aborts_map(
+) -> &'static parking_lot::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>> {
+    ACTIVE_SHELL_ABORTS.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
+}
 
 fn status_cell() -> &'static RwLock<RelayLiveStatus> {
     RELAY_STATUS.get_or_init(|| {
@@ -794,6 +805,11 @@ fn handle_incoming_command(
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
+            let timeout_sec = msg
+                .get("timeoutSec")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 300);
             let req_cwd = msg
                 .get("cwd")
                 .and_then(|x| x.as_str())
@@ -816,9 +832,17 @@ fn handle_incoming_command(
                     .display()
                     .to_string()
             };
+            let abort_flag = Arc::new(AtomicBool::new(false));
+            if let Some(ref rid) = req_id {
+                shell_aborts_map().lock().insert(rid.clone(), abort_flag.clone());
+            }
             let tx = reply_tx.clone();
             tokio::spawn(async move {
-                let mut out = execute_shell_bounded(&command, &cwd).await;
+                let mut out =
+                    execute_shell_bounded(&command, &cwd, timeout_sec, Some(abort_flag)).await;
+                if let Some(ref rid) = req_id {
+                    shell_aborts_map().lock().remove(rid);
+                }
                 if let Some(cid) = client_id {
                     out["clientId"] = Value::String(cid);
                 }
@@ -827,6 +851,41 @@ fn handle_incoming_command(
                 }
                 let _ = tx.send(out);
             });
+        }
+        "shell.abort" => {
+            let target_req = msg
+                .get("targetReqId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            let mut aborted_count = 0usize;
+            {
+                let map = shell_aborts_map().lock();
+                if !target_req.is_empty() {
+                    if let Some(flag) = map.get(target_req) {
+                        flag.store(true, Ordering::SeqCst);
+                        aborted_count += 1;
+                    }
+                } else {
+                    for flag in map.values() {
+                        flag.store(true, Ordering::SeqCst);
+                        aborted_count += 1;
+                    }
+                }
+            }
+            let mut out = json!({
+                "type": "shell.abort.res",
+                "ok": true,
+                "targetReqId": target_req,
+                "aborted": aborted_count,
+            });
+            if let Some(cid) = client_id {
+                out["clientId"] = Value::String(cid);
+            }
+            if let Some(rid) = req_id {
+                out["reqId"] = Value::String(rid);
+            }
+            let _ = reply_tx.send(out);
         }
         _ => {}
     }
@@ -959,7 +1018,56 @@ fn handle_fs_read(path_str: &str) -> Value {
     })
 }
 
-async fn execute_shell_bounded(command: &str, cwd: &str) -> Value {
+const CWD_MARKER_START: &[u8] = b"\n__JAC_CWD_8f3a__:";
+const CWD_MARKER_END: &[u8] = b":__END_JAC_CWD__";
+
+fn extract_and_strip_cwd_marker(stdout_bytes: &mut Vec<u8>, tail_bytes: &[u8]) -> Option<String> {
+    // 1. Check direct suffix inside captured stdout_bytes (normal <= 64 KB output)
+    if let Some(end_pos) = stdout_bytes
+        .windows(CWD_MARKER_END.len())
+        .rposition(|w| w == CWD_MARKER_END)
+    {
+        if let Some(rel_start) = stdout_bytes[..end_pos]
+            .windows(CWD_MARKER_START.len())
+            .rposition(|w| w == CWD_MARKER_START)
+        {
+            let pwd_start = rel_start + CWD_MARKER_START.len();
+            let pwd = String::from_utf8_lossy(&stdout_bytes[pwd_start..end_pos]).to_string();
+            let after_end = end_pos + CWD_MARKER_END.len();
+            // Remove exactly the marker span (keeping any trailing bytes if present)
+            stdout_bytes.drain(rel_start..after_end);
+            if !pwd.is_empty() && Path::new(&pwd).is_dir() {
+                return Some(pwd);
+            }
+        }
+    }
+    // 2. Fallback: check rolling tail buffer when stdout exceeded the 64 KB capture cap
+    if !tail_bytes.is_empty() {
+        if let Some(end_pos) = tail_bytes
+            .windows(CWD_MARKER_END.len())
+            .rposition(|w| w == CWD_MARKER_END)
+        {
+            if let Some(rel_start) = tail_bytes[..end_pos]
+                .windows(CWD_MARKER_START.len())
+                .rposition(|w| w == CWD_MARKER_START)
+            {
+                let pwd_start = rel_start + CWD_MARKER_START.len();
+                let pwd = String::from_utf8_lossy(&tail_bytes[pwd_start..end_pos]).to_string();
+                if !pwd.is_empty() && Path::new(&pwd).is_dir() {
+                    return Some(pwd);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn execute_shell_bounded(
+    command: &str,
+    cwd: &str,
+    timeout_sec: u64,
+    abort: Option<Arc<AtomicBool>>,
+) -> Value {
     let t0 = Instant::now();
     if command.trim().is_empty() {
         return json!({
@@ -973,37 +1081,63 @@ async fn execute_shell_bounded(command: &str, cwd: &str) -> Value {
         });
     }
 
-    let mut cmd = if cfg!(windows) {
+    #[cfg(windows)]
+    let mut cmd = {
+        let wrapped = format!(
+            "$ErrorActionPreference = 'Continue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {command}\n$__jac_ec = if ($LASTEXITCODE -ne $null) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}; Write-Host -NoNewline (\"`n__JAC_CWD_8f3a__:\" + (Get-Location).Path + \":__END_JAC_CWD__\"); exit $__jac_ec"
+        );
         let mut c = tokio::process::Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        #[cfg(windows)]
-        {
-            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        c
-    } else {
-        let sh = if Path::new("/bin/zsh").exists() {
-            "/bin/zsh"
-        } else {
-            "/bin/sh"
-        };
-        let mut c = tokio::process::Command::new(sh);
-        c.args(["-lc", command]);
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &wrapped]);
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
 
-    cmd.current_dir(cwd);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    cmd.stdin(std::process::Stdio::null());
+    #[cfg(not(windows))]
+    let mut cmd = {
+        // Normalize CRLF / lone CR from mobile/Windows clipboards so multi-line bash & heredocs (`EOF`) never break
+        let norm_cmd = command.replace("\r\n", "\n").replace('\r', "\n");
+        let (shell, supports_local_trap) = if Path::new("/bin/bash").is_file() {
+            ("/bin/bash", true)
+        } else if Path::new("/bin/zsh").is_file() {
+            ("/bin/zsh", true)
+        } else {
+            ("/bin/sh", false)
+        };
+        let wrapped = if supports_local_trap {
+            format!(
+                "__jac_on_exit() {{\n  local __ec=$?\n  trap - EXIT\n  printf '\\n__JAC_CWD_8f3a__:%s:__END_JAC_CWD__' \"$PWD\"\n  exit \"$__ec\"\n}}\ntrap __jac_on_exit EXIT\n{norm_cmd}\n"
+            )
+        } else {
+            format!("{norm_cmd}\n")
+        };
+        let mut c = tokio::process::Command::new(shell);
+        // Non-login `-c` avoids Pop!_OS `/etc/profile.d/im-config_wayland.sh` fork storm while keeping full Bash syntax
+        c.args(["-c", &wrapped]);
+        #[cfg(unix)]
+        c.process_group(0);
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        c.env(
+            "PATH",
+            format!("{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:{cur_path}"),
+        );
+        c
+    };
 
-    let child = match cmd.spawn() {
+    cmd.current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
         Ok(ch) => ch,
         Err(e) => {
             return json!({
                 "type": "shell.exec.res",
                 "ok": false,
                 "command": command,
+                "cwd": cwd,
                 "code": -1,
                 "stdout": "",
                 "stderr": format!("Failed to spawn shell: {e}"),
@@ -1012,49 +1146,214 @@ async fn execute_shell_bounded(command: &str, cwd: &str) -> Value {
         }
     };
 
+    let child_pid = child.id();
     let job = ProcessJob::new();
-    if let (Some(ref j), Some(pid)) = (&job, child.id()) {
+    if let (Some(ref j), Some(pid)) = (&job, child_pid) {
         j.assign_pid(pid);
     }
 
-    match tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await {
-        Ok(Ok(out)) => {
-            const CAP: usize = 64 * 1024;
-            let stdout = String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(CAP)]).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(CAP)]).to_string();
+    let kill_tree = |pid_opt: Option<u32>, job_opt: &Option<ProcessJob>| {
+        if let Some(j) = job_opt {
+            j.terminate_all();
+        }
+        #[cfg(windows)]
+        if let Some(pid) = pid_opt {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(0x0800_0000)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        #[cfg(unix)]
+        if let Some(pid) = pid_opt {
+            unsafe {
+                let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    };
+
+    const CAP: usize = 64 * 1024;
+    const TAIL_CAP: usize = 1024;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_acc = Arc::new(parking_lot::Mutex::new((Vec::<u8>::new(), Vec::<u8>::new(), false)));
+    let err_acc = Arc::new(parking_lot::Mutex::new((Vec::<u8>::new(), false)));
+    let out_acc_c = out_acc.clone();
+    let err_acc_c = err_acc.clone();
+
+    let read_stdout = tokio::spawn(async move {
+        if let Some(mut s) = stdout_pipe {
+            use tokio::io::AsyncReadExt;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = s.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let slice = &chunk[..n];
+                let mut g = out_acc_c.lock();
+                let rem = CAP.saturating_sub(g.0.len());
+                if rem > 0 {
+                    let take = n.min(rem);
+                    g.0.extend_from_slice(&slice[..take]);
+                    if take < n {
+                        g.2 = true;
+                    }
+                } else {
+                    g.2 = true;
+                }
+                if g.2 {
+                    g.1.extend_from_slice(slice);
+                    if g.1.len() > TAIL_CAP {
+                        let drop_n = g.1.len() - TAIL_CAP;
+                        g.1.drain(..drop_n);
+                    }
+                }
+            }
+        }
+    });
+
+    let read_stderr = tokio::spawn(async move {
+        if let Some(mut s) = stderr_pipe {
+            use tokio::io::AsyncReadExt;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = s.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut g = err_acc_c.lock();
+                let rem = CAP.saturating_sub(g.0.len());
+                if rem > 0 {
+                    let take = n.min(rem);
+                    g.0.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        g.1 = true;
+                    }
+                } else {
+                    g.1 = true;
+                }
+            }
+        }
+    });
+
+    let wait_abort_cancel = async {
+        match abort {
+            Some(flag) => {
+                while !flag.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+
+    enum WaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Aborted,
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        _ = wait_abort_cancel => {
+            kill_tree(child_pid, &job);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            WaitOutcome::Aborted
+        }
+        _ = tokio::time::sleep(Duration::from_secs(timeout_sec)) => {
+            kill_tree(child_pid, &job);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            WaitOutcome::TimedOut
+        }
+        st = child.wait() => WaitOutcome::Exited(st),
+    };
+
+    // Never hang if a background daemon (e.g. `systemctl --user start ...` or `foo &`) inherited stdout/stderr:
+    // drain up to 150 ms after shell exit, then abort reader tasks to close pipe FDs cleanly.
+    let out_abort = read_stdout.abort_handle();
+    let err_abort = read_stderr.abort_handle();
+    if tokio::time::timeout(Duration::from_millis(150), async {
+        let _ = read_stdout.await;
+        let _ = read_stderr.await;
+    })
+    .await
+    .is_err()
+    {
+        out_abort.abort();
+        err_abort.abort();
+    }
+
+    let (mut stdout_bytes, tail_bytes, out_trunc) = std::mem::take(&mut *out_acc.lock());
+    let (stderr_bytes, err_trunc) = std::mem::take(&mut *err_acc.lock());
+    let final_cwd = extract_and_strip_cwd_marker(&mut stdout_bytes, &tail_bytes)
+        .unwrap_or_else(|| cwd.to_string())
+        .replace('\\', "/");
+
+    let mut stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    if out_trunc {
+        stdout.push_str("\n...[stdout truncated at 64 KB]");
+    }
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    if err_trunc {
+        stderr.push_str("\n...[stderr truncated at 64 KB]");
+    }
+
+    match outcome {
+        WaitOutcome::Exited(Ok(status)) => json!({
+            "type": "shell.exec.res",
+            "ok": true,
+            "command": command,
+            "cwd": final_cwd,
+            "code": status.code().unwrap_or(-1),
+            "stdout": stdout,
+            "stderr": stderr,
+            "durationMs": t0.elapsed().as_millis() as u64,
+        }),
+        WaitOutcome::Exited(Err(e)) => json!({
+            "type": "shell.exec.res",
+            "ok": false,
+            "command": command,
+            "cwd": final_cwd,
+            "code": -1,
+            "stdout": stdout,
+            "stderr": format!("Shell wait error: {e}"),
+            "durationMs": t0.elapsed().as_millis() as u64,
+        }),
+        WaitOutcome::TimedOut => {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&format!(
+                "Command timed out after {timeout_sec}s (process group terminated cleanly)"
+            ));
             json!({
                 "type": "shell.exec.res",
-                "ok": true,
+                "ok": false,
                 "command": command,
-                "cwd": cwd,
-                "code": out.status.code().unwrap_or(-1),
+                "cwd": final_cwd,
+                "code": -1,
                 "stdout": stdout,
                 "stderr": stderr,
                 "durationMs": t0.elapsed().as_millis() as u64,
             })
         }
-        Ok(Err(e)) => json!({
-            "type": "shell.exec.res",
-            "ok": false,
-            "command": command,
-            "cwd": cwd,
-            "code": -1,
-            "stdout": "",
-            "stderr": format!("Shell wait error: {e}"),
-            "durationMs": t0.elapsed().as_millis() as u64,
-        }),
-        Err(_) => {
-            if let Some(j) = job {
-                j.terminate_all();
+        WaitOutcome::Aborted => {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
             }
+            stderr.push_str("Command aborted by user (process group terminated)");
             json!({
                 "type": "shell.exec.res",
                 "ok": false,
                 "command": command,
-                "cwd": cwd,
-                "code": -1,
-                "stdout": "",
-                "stderr": "Command timed out after 30s (terminated cleanly)",
+                "cwd": final_cwd,
+                "code": 130,
+                "stdout": stdout,
+                "stderr": stderr,
+                "aborted": true,
                 "durationMs": t0.elapsed().as_millis() as u64,
             })
         }
@@ -1345,5 +1644,58 @@ mod tests {
             Some("cliff".to_string())
         );
         assert_eq!(parse_token_slice_handle(""), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_shell_bounded_handles_multiline_heredoc_crlf_bashisms_daemon_and_cd() {
+        let tmp = std::env::temp_dir().join(format!("jac_shell_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let script_path = tmp.join("guardian_test.sh");
+
+        // 1. Multi-line heredoc with CRLF endings, `#!/usr/bin/env bash`, `set -euo pipefail`, `[[ ]]`, and `{1..3}`
+        let cmd = format!(
+            "cat << 'EOF' > '{}'\r\n#!/usr/bin/env bash\r\nset -euo pipefail\r\nitems=()\r\nfor i in {{1..3}}; do\r\n  [[ \"$i\" -gt 0 ]] && items+=(\"$i\")\r\ndone\r\necho \"ok:${{#items[@]}}\"\r\nEOF\r\nchmod +x '{}'\r\n'{}'",
+            script_path.display(),
+            script_path.display(),
+            script_path.display()
+        );
+        let res = execute_shell_bounded(&cmd, tmp.to_str().unwrap(), 10, None).await;
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["code"], 0, "stderr={}", res["stderr"]);
+        assert_eq!(res["stdout"].as_str().unwrap().trim(), "ok:3");
+
+        // 2. Detached background child inheriting stdout/stderr must NOT hang for timeout
+        let t0 = Instant::now();
+        let res_bg = execute_shell_bounded("(sleep 10) &\necho 'detached-ready'", tmp.to_str().unwrap(), 8, None).await;
+        assert_eq!(res_bg["code"], 0);
+        assert_eq!(res_bg["stdout"].as_str().unwrap().trim(), "detached-ready");
+        assert!(t0.elapsed() < Duration::from_secs(2), "daemon FD leak hung execute_shell_bounded: {:?}", t0.elapsed());
+
+        // 3. Stateful `cd` updates returned `cwd` without polluting stdout, and preserves non-zero exit status
+        let sub = tmp.join("nested_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let res_cd = execute_shell_bounded("cd nested_dir && printf 'clean-out'", tmp.to_str().unwrap(), 5, None).await;
+        assert_eq!(res_cd["code"], 0);
+        assert_eq!(res_cd["stdout"], "clean-out");
+        assert!(res_cd["cwd"].as_str().unwrap().ends_with("nested_dir"));
+
+        let res_fail = execute_shell_bounded("set -e\ncd nested_dir\n(exit 17)", tmp.to_str().unwrap(), 5, None).await;
+        assert_eq!(res_fail["code"], 17);
+        assert!(res_fail["cwd"].as_str().unwrap().ends_with("nested_dir"));
+
+        // 4. Live abort kills entire Unix process group promptly
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_c = abort.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            abort_c.store(true, Ordering::SeqCst);
+        });
+        let t_ab = Instant::now();
+        let res_ab = execute_shell_bounded("sleep 30", tmp.to_str().unwrap(), 15, Some(abort)).await;
+        assert_eq!(res_ab["aborted"], true);
+        assert!(t_ab.elapsed() < Duration::from_secs(2));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

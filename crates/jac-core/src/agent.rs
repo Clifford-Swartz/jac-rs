@@ -364,7 +364,7 @@ async fn engine_main(
                         let mut shut_down_old = false;
                         let need_launch = match g.as_mut() {
                             Some(rt) => {
-                                if rt.is_alive() && rt.matches_config(&cfg_path) {
+                                if rt.is_alive() && rt.matches_config_and_loras(&cfg_path, &cfg) {
                                     false
                                 } else {
                                     rt.shutdown();
@@ -503,6 +503,222 @@ async fn engine_main(
                     .await
                     .unwrap_or_else(|e| format!("GPU tune task error: {e}"));
                     emit(&tx_c, &wake_c, UiEvent::Toast(res));
+                });
+            }
+            UiCommand::ApplySleepLora => {
+                let cfg = config.read().clone();
+                let strata_http_c = strata_http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    let mut g = strata_http_c.lock().await;
+                    let live_gguf = g.as_mut().and_then(|rt| {
+                        if rt.is_alive() && rt.is_gguf {
+                            Some((
+                                rt.port,
+                                rt.config_path.clone(),
+                                rt.matches_config_and_loras(&rt.config_path, &cfg),
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                    match live_gguf {
+                        Some((port, _cp, true)) => {
+                            let cfg_c = cfg.clone();
+                            let msg = tokio::task::spawn_blocking(move || {
+                                crate::sleep::apply_live_lora_scales(port, &cfg_c)
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or_else(|| "Sleep LoRA scale updated".into());
+                            emit(&tx_c, &wake_c, UiEvent::Toast(msg));
+                        }
+                        Some((_port, cp, false)) => {
+                            if let Some(mut old) = g.take() {
+                                old.shutdown();
+                            }
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            let cfg_c = cfg.clone();
+                            match tokio::task::spawn_blocking(move || StrataHttpRuntime::launch(&cp, &cfg_c)).await {
+                                Ok(Ok(rt)) => {
+                                    *g = Some(rt);
+                                    emit(&tx_c, &wake_c, UiEvent::StrataState { loaded: true, active_effort: None, tok_s: None });
+                                    emit(&tx_c, &wake_c, UiEvent::Toast("Reloaded local model with updated Sleep LoRA mounts".into()));
+                                }
+                                Ok(Err(e)) => emit(&tx_c, &wake_c, UiEvent::Toast(format!("Sleep LoRA reload failed: {e}"))),
+                                Err(e) => emit(&tx_c, &wake_c, UiEvent::Toast(format!("Sleep LoRA task failed: {e}"))),
+                            }
+                        }
+                        None => {
+                            let mounts = crate::sleep::active_lora_mounts(&cfg);
+                            let msg = if mounts.is_empty() {
+                                "Sleep LoRA disabled — base GGUF will load stock".into()
+                            } else {
+                                format!("Sleep Mode armed ({} LoRA adapter(s) will mount on next model load)", mounts.len())
+                            };
+                            emit(&tx_c, &wake_c, UiEvent::Toast(msg));
+                        }
+                    }
+                });
+            }
+            UiCommand::TriggerSleepNow { dry_run } => {
+                let cfg_snap = config.read().clone();
+                let cfg_arc = config.clone();
+                let strata_c = strata.clone();
+                let strata_http_c = strata_http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    // VRAM collision guard: cleanly unload local LLM before local 30B Q4_K sleep training
+                    if !dry_run && cfg_snap.sleep.backend != "cloud_h200" {
+                        let s1 = strata_c.lock().await.take();
+                        let s2 = strata_http_c.lock().await.take();
+                        if s1.is_some() || s2.is_some() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Some(mut rt) = s1 { rt.shutdown(); }
+                                if let Some(mut rt) = s2 { rt.shutdown(); }
+                            })
+                            .await;
+                            emit(
+                                &tx_c,
+                                &wake_c,
+                                UiEvent::StrataState {
+                                    loaded: false,
+                                    active_effort: None,
+                                    tok_s: None,
+                                },
+                            );
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                        }
+                        emit(&tx_c, &wake_c, UiEvent::Toast("Local Sleep Mode started on RX 7900 XTX ($0.00)…".into()));
+                    }
+                    let args: Vec<&'static str> = if dry_run {
+                        vec!["run", "--dry-run"]
+                    } else {
+                        vec!["run"]
+                    };
+                    let res = tokio::task::spawn_blocking(move || crate::sleep::run_jac_sleep_cli(&args)).await;
+                    let msg = match res {
+                        Ok(Ok(out)) => {
+                            if !dry_run {
+                                // Reload config in memory so fresh activeSkillLora is picked up immediately
+                                *cfg_arc.write() = JacConfig::load();
+                            }
+                            if let Ok(v) = serde_json::from_str::<Value>(&out) {
+                                v.get("message")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| {
+                                        let n = v.get("replay_traces").or_else(|| v.get("traces")).or_else(|| v.get("n_traces")).and_then(|x| x.as_u64()).unwrap_or(0);
+                                        if dry_run {
+                                            format!("Local Sleep dry-run OK: {n} verified traces ready ($0.00)")
+                                        } else {
+                                            format!("Local Sleep complete ({n} traces · $0.00 · fresh GGUF LoRA armed)")
+                                        }
+                                    })
+                            } else {
+                                out.lines().last().unwrap_or("Sleep CLI finished").to_string()
+                            }
+                        }
+                        Ok(Err(e)) => format!("Sleep Mode: {e}"),
+                        Err(e) => format!("Sleep task error: {e}"),
+                    };
+                    emit(&tx_c, &wake_c, UiEvent::Toast(msg));
+                });
+            }
+            UiCommand::TriggerProjectSleep { project, force } => {
+                let cfg_snap = config.read().clone();
+                let cfg_arc = config.clone();
+                let strata_c = strata.clone();
+                let strata_http_c = strata_http.clone();
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    if cfg_snap.sleep.backend != "cloud_h200" {
+                        let s1 = strata_c.lock().await.take();
+                        let s2 = strata_http_c.lock().await.take();
+                        if s1.is_some() || s2.is_some() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Some(mut rt) = s1 { rt.shutdown(); }
+                                if let Some(mut rt) = s2 { rt.shutdown(); }
+                            })
+                            .await;
+                            emit(
+                                &tx_c,
+                                &wake_c,
+                                UiEvent::StrataState {
+                                    loaded: false,
+                                    active_effort: None,
+                                    tok_s: None,
+                                },
+                            );
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                        }
+                    }
+                    let label = project.as_deref().unwrap_or("all projects").to_string();
+                    emit(
+                        &tx_c,
+                        &wake_c,
+                        UiEvent::Toast(format!("Local RX 7900 XTX Sleep consolidating [{label}] ($0.00)…")),
+                    );
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut args_owned: Vec<String> = vec!["run".into()];
+                        if let Some(p) = project {
+                            args_owned.push("--project".into());
+                            args_owned.push(p);
+                        }
+                        if force {
+                            args_owned.push("--force".into());
+                            args_owned.push("--min-traces".into());
+                            args_owned.push("1".into());
+                        }
+                        let refs: Vec<&str> = args_owned.iter().map(|s| s.as_str()).collect();
+                        crate::sleep::run_jac_sleep_cli(&refs)
+                    })
+                    .await;
+                    let msg = match res {
+                        Ok(Ok(out)) => {
+                            *cfg_arc.write() = JacConfig::load();
+                            if let Ok(v) = serde_json::from_str::<Value>(&out) {
+                                let n_ad = v.get("adapters").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+                                format!("Sleep complete ($0.00): updated {n_ad} project LoRA(s) [{label}]")
+                            } else {
+                                out.lines().last().unwrap_or("Project sleep finished").to_string()
+                            }
+                        }
+                        Ok(Err(e)) => format!("Sleep [{label}]: {e}"),
+                        Err(e) => format!("Sleep task error: {e}"),
+                    };
+                    emit(&tx_c, &wake_c, UiEvent::Toast(msg));
+                });
+            }
+            UiCommand::ToggleSleepTimer { enable, time_hhmm } => {
+                let tx_c = evt_tx.clone();
+                let wake_c = wake.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        if enable {
+                            let t = if time_hhmm.trim().is_empty() { "03:00".to_string() } else { time_hhmm };
+                            crate::sleep::run_jac_sleep_cli(&["install-timer", "--time", &t])
+                        } else {
+                            crate::sleep::run_jac_sleep_cli(&["install-timer", "--disable"])
+                        }
+                    })
+                    .await;
+                    let msg = match res {
+                        Ok(Ok(_)) => {
+                            if enable {
+                                "Armed nightly GPU-idle auto-sleep timer ($0.00 local)".into()
+                            } else {
+                                "Disabled nightly auto-sleep timer".into()
+                            }
+                        }
+                        Ok(Err(e)) => format!("Sleep timer: {e}"),
+                        Err(e) => format!("Sleep timer error: {e}"),
+                    };
+                    emit(&tx_c, &wake_c, UiEvent::Toast(msg));
                 });
             }
             UiCommand::StopVoice => {
@@ -3375,7 +3591,11 @@ async fn execute_tool(
             }
         }
         "jac__run_shell" => {
-            let cmd_str = args.get("command").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let raw_cmd_str = args.get("command").and_then(|x| x.as_str()).unwrap_or("");
+            #[cfg(not(windows))]
+            let cmd_str = raw_cmd_str.replace("\r\n", "\n").replace('\r', "\n");
+            #[cfg(windows)]
+            let cmd_str = raw_cmd_str.to_string();
             let timeout_sec = args
                 .get("timeout_sec")
                 .and_then(|x| x.as_u64())
@@ -5059,6 +5279,7 @@ async fn run_turn(
         prune_old_images(&mut h, 2);
         h.clone()
     };
+    let turn_start_idx = convo.len().saturating_sub(1);
 
     // Tab-scoped + prompt-intent dynamic toolkits: mount visible split tabs' toolkits + any toolkits
     // already used in this conversation + clear domain intent from the user's prompt (avoids 25K-token
@@ -5170,12 +5391,30 @@ async fn run_turn(
 
         let step_res: Result<bool> = if is_strata_http {
             let cfg_path = PathBuf::from(model_id.strip_prefix("local:").unwrap_or(&model_id));
+            let mut cfg_for_cwd = cfg.clone();
+            cfg_for_cwd.last_cwd = cwd.clone();
             let launch_info: Result<(u16, String, bool, bool, Option<Vec<String>>)> = {
                 let mut guard = strata_http.lock().await;
                 let mut shut_down_old = false;
                 let existing = match guard.as_mut() {
                     Some(rt) => {
-                        if rt.is_alive() && rt.matches_config(&cfg_path) {
+                        let warm_ok = if !rt.is_alive() || !rt.matches_config(&cfg_path) {
+                            false
+                        } else if rt.is_gguf && step_idx == 0 {
+                            let port = rt.port;
+                            let cfg_check = cfg_for_cwd.clone();
+                            let cwd_check = cwd.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::sleep::apply_live_lora_scales_for_cwd(port, &cfg_check, &cwd_check)
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_some()
+                        } else {
+                            true
+                        };
+                        if warm_ok {
                             rt.last_used = std::time::Instant::now();
                             Some((
                                 rt.port,
@@ -5207,7 +5446,7 @@ async fn run_turn(
                             if shut_down_old {
                                 tokio::time::sleep(Duration::from_millis(400)).await;
                             }
-                            let cfg_c = cfg.clone();
+                            let cfg_c = cfg_for_cwd.clone();
                             let cp_c = cfg_path.clone();
                             match tokio::task::spawn_blocking(move || StrataHttpRuntime::launch(&cp_c, &cfg_c)).await {
                                 Ok(Ok(rt)) => {
@@ -5241,7 +5480,7 @@ async fn run_turn(
                         if shut_down_old {
                             tokio::time::sleep(Duration::from_millis(400)).await;
                         }
-                        let cfg_c = cfg.clone();
+                        let cfg_c = cfg_for_cwd.clone();
                         let cp_c = cfg_path.clone();
                         match tokio::task::spawn_blocking(move || StrataHttpRuntime::launch(&cp_c, &cfg_c)).await {
                             Ok(Ok(rt)) => {
@@ -5551,7 +5790,11 @@ async fn run_turn(
                     continue;
                 }
             }
-            convo.push(json!({ "role": "assistant", "content": turn_text }));
+            let mut final_msg = json!({ "role": "assistant", "content": turn_text });
+            if !turn_thinking.trim().is_empty() {
+                final_msg["reasoning_content"] = Value::String(turn_thinking);
+            }
+            convo.push(final_msg);
             break;
         }
 
@@ -5781,6 +6024,17 @@ async fn run_turn(
             emit(&tx, &wake, UiEvent::TextDelta(format!("\n{notice}")));
         }
         convo.push(json!({ "role": "assistant", "content": notice }));
+    }
+
+    // Passively bank oracle-verified on-policy Harmony traces for JAC Sleep Mode BEFORE stripping reasoning_content
+    if !abort.load(Ordering::Acquire) {
+        let _ = crate::sleep::record_verified_turn_if_eligible(
+            &cfg,
+            &model_id,
+            &cwd,
+            &convo,
+            turn_start_idx,
+        );
     }
 
     // Strip reasoning_content and prune old images before persisting to long-term history

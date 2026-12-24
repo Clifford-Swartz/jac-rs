@@ -373,6 +373,18 @@ pub enum UiCommand {
         items: Vec<TimelineItem>,
     },
     RunGpuTune,
+    ApplySleepLora,
+    TriggerSleepNow {
+        dry_run: bool,
+    },
+    TriggerProjectSleep {
+        project: Option<String>,
+        force: bool,
+    },
+    ToggleSleepTimer {
+        enable: bool,
+        time_hhmm: String,
+    },
     ToggleVoice {
         cwd: String,
         open_panels: Vec<PanelId>,

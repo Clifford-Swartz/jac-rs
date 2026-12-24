@@ -9,6 +9,7 @@ pub mod pcb_rules;
 pub mod pdf;
 pub mod relay;
 pub mod search;
+pub mod sleep;
 pub mod storage;
 pub mod strata;
 pub mod types;

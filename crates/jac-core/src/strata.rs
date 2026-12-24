@@ -1340,6 +1340,7 @@ pub struct StrataHttpRuntime {
     pub is_gguf: bool,
     pub supports_vision: bool,
     pub reasoning_effort_levels: Option<Vec<String>>,
+    pub lora_signature: String,
     pub last_used: Instant,
 }
 
@@ -1378,7 +1379,12 @@ impl StrataHttpRuntime {
             } else {
                 probe_strata_http_ready(port)
             };
+            let lora_sig = crate::sleep::lora_mount_signature(cfg);
+            let lora_arg = crate::sleep::lora_scaled_arg(cfg);
             if already_ready {
+                if is_llama_hip {
+                    let _ = crate::sleep::apply_live_lora_scales(port, cfg);
+                }
                 let (levels, vision) = if is_llama_hip {
                     probe_llama_props(port, fallback_vision)
                 } else {
@@ -1392,6 +1398,7 @@ impl StrataHttpRuntime {
                     is_gguf: is_llama_hip,
                     supports_vision: vision,
                     reasoning_effort_levels: levels,
+                    lora_signature: lora_sig,
                     last_used: Instant::now(),
                 });
             }
@@ -1407,6 +1414,11 @@ impl StrataHttpRuntime {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(if keep_warm { Stdio::null() } else { Stdio::piped() });
+            if let Some(ref la) = lora_arg {
+                cmd.env("JAC_SLEEP_LORA_SCALED", la);
+            } else {
+                cmd.env_remove("JAC_SLEEP_LORA_SCALED");
+            }
             #[cfg(unix)]
             if keep_warm {
                 use std::os::unix::process::CommandExt;
@@ -1436,6 +1448,7 @@ impl StrataHttpRuntime {
                 is_gguf: is_llama_hip,
                 supports_vision: fallback_vision,
                 reasoning_effort_levels: None,
+                lora_signature: lora_sig,
                 last_used: Instant::now(),
             };
             let deadline = Instant::now() + Duration::from_secs(150);
@@ -1546,6 +1559,7 @@ impl StrataHttpRuntime {
             is_gguf: false,
             supports_vision: true,
             reasoning_effort_levels: None,
+            lora_signature: String::new(),
             last_used: Instant::now(),
         };
 
@@ -1707,6 +1721,11 @@ impl StrataHttpRuntime {
             }
         }
 
+        let lora_sig = crate::sleep::lora_mount_signature(cfg);
+        if let Some(lora_arg) = crate::sleep::lora_scaled_arg(cfg) {
+            cmd.arg("--lora-scaled").arg(lora_arg);
+        }
+
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1730,6 +1749,7 @@ impl StrataHttpRuntime {
             is_gguf: true,
             supports_vision: has_mmproj,
             reasoning_effort_levels: None,
+            lora_signature: lora_sig,
             last_used: Instant::now(),
         };
 
@@ -1791,6 +1811,16 @@ impl StrataHttpRuntime {
     pub fn matches_config(&self, path: &Path) -> bool {
         normalize_path_key(&self.config_path.to_string_lossy())
             == normalize_path_key(&path.to_string_lossy())
+    }
+
+    pub fn matches_config_and_loras(&self, path: &Path, cfg: &JacConfig) -> bool {
+        if !self.matches_config(path) {
+            return false;
+        }
+        if !self.is_gguf {
+            return true;
+        }
+        self.lora_signature == crate::sleep::lora_mount_signature(cfg)
     }
 
     pub fn shutdown(&mut self) {

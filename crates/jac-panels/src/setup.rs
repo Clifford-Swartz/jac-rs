@@ -77,6 +77,7 @@ impl SetupPanel {
                 check_whisper_stt(&cfg),
                 check_kicad_pcb(&cfg),
                 check_cad_server(&cfg),
+                check_sleep_mode(&cfg),
             ];
             let ts = chrono::Local::now().format("%H:%M:%S").to_string();
             let _ = tx.send((comps, ts));
@@ -1191,6 +1192,44 @@ fn check_kicad_pcb(cfg: &JacConfig) -> ComponentCheck {
 }
 
 fn check_cad_server(cfg: &JacConfig) -> ComponentCheck {
+    let sculta_cli = jac_home_dir()
+        .join("bin")
+        .join(if cfg!(windows) { "sculta.exe" } else { "sculta" });
+    let sculta_mcp = jac_home_dir()
+        .join("bin")
+        .join(if cfg!(windows) { "sculta-mcp.exe" } else { "sculta-mcp" });
+    let has_sculta_cli = sculta_cli.is_file() || find_exe("sculta").is_some();
+    let has_sculta_mcp = sculta_mcp.is_file() || find_exe("sculta-mcp").is_some();
+    let mcp_has_sculta = cfg
+        .mcp_servers
+        .iter()
+        .any(|(k, v)| !v.disabled && (k.to_lowercase().contains("sculta") || k.to_lowercase().contains("cad")));
+
+    if has_sculta_cli && has_sculta_mcp && mcp_has_sculta {
+        let bin_ref = if sculta_cli.is_file() {
+            sculta_cli
+        } else {
+            find_exe("sculta").unwrap_or(sculta_mcp)
+        };
+        return ComponentCheck {
+            name: "Sculta 3D Engine",
+            feature: "Parametric B-Rep · MCP",
+            desc: "Pure-Rust watertight B-Rep CAD kernel, STEP/3MF/GLB exporter, and sculta-mcp server.",
+            status: CheckStatus::Ready,
+            detail: format!("sculta + sculta-mcp ready ({})", bin_ref.display()),
+            size_hint: format_bytes_gb(&bin_ref),
+        };
+    } else if has_sculta_cli || has_sculta_mcp {
+        return ComponentCheck {
+            name: "Sculta 3D Engine",
+            feature: "Parametric B-Rep · MCP",
+            desc: "Pure-Rust watertight B-Rep CAD kernel, STEP/3MF/GLB exporter, and sculta-mcp server.",
+            status: CheckStatus::Partial,
+            detail: "Sculta binary found; enable `sculta` in mcpServers (~/.jac/config.json)".into(),
+            size_hint: String::new(),
+        };
+    }
+
     let server_dir = jac_repo_server_dir();
     let cad_script = server_dir
         .as_ref()
@@ -1229,16 +1268,76 @@ fn check_cad_server(cfg: &JacConfig) -> ComponentCheck {
         ),
         (None, None, false) => (
             CheckStatus::Missing,
-            "cad_tools.py / CAD server not found".into(),
+            "Install sculta / sculta-mcp into ~/.jac/bin/".into(),
         ),
     };
 
     ComponentCheck {
-        name: "CAD server",
+        name: "Sculta 3D / CAD",
         feature: "Parametric 3D",
-        desc: "Parametric CAD kernel & STL/GLTF mesh generation server.",
+        desc: "Pure-Rust Sculta B-Rep CAD kernel & STEP/3MF/GLB/STL mesh server.",
         status,
         detail,
         size_hint: String::new(),
+    }
+}
+
+fn check_sleep_mode(cfg: &JacConfig) -> ComponentCheck {
+    let st = jac_core::sleep::inspect_sleep_status(cfg);
+    let n_donors = st.donors.len();
+    let n_adapters = st.gguf_adapters.len();
+    let total_bytes: u64 = st
+        .gguf_adapters
+        .iter()
+        .map(|a| a.size_bytes)
+        .sum::<u64>()
+        + st.donors.iter().map(|d| d.size_bytes).sum::<u64>();
+    let size_hint = if total_bytes > 0 {
+        format_size_bytes(total_bytes)
+    } else {
+        String::new()
+    };
+
+    let (status, detail) = if st.cli_ready && n_donors > 0 && n_adapters > 0 {
+        let mount_tag = if cfg.sleep.enabled { "hot-bank ON" } else { "standby" };
+        let tmr_tag = if st.timer_enabled { " · 3AM timer" } else { "" };
+        (
+            CheckStatus::Ready,
+            format!(
+                "{n_adapters} LoRA(s) ({mount_tag}) · {} proj · {} traces{tmr_tag}",
+                st.projects.len(),
+                st.verified_trace_count
+            ),
+        )
+    } else if st.cli_ready && (n_donors > 0 || n_adapters > 0) {
+        (
+            CheckStatus::Partial,
+            format!(
+                "CLI ready · {n_donors} donor(s) · {n_adapters} GGUF LoRA(s) · {} traces",
+                st.verified_trace_count
+            ),
+        )
+    } else if st.cli_ready {
+        (
+            CheckStatus::Partial,
+            format!(
+                "jac-sleep ready; run `jac-sleep download-donor` ({} traces)",
+                st.verified_trace_count
+            ),
+        )
+    } else {
+        (
+            CheckStatus::Missing,
+            format!("jac-sleep not found at {}", st.cli_path.display()),
+        )
+    };
+
+    ComponentCheck {
+        name: "Sleep Mode (Catalyzed LoRA)",
+        feature: "Continual Learning",
+        desc: "Overnight catalyzed LoRA consolidation + zero-requant `--lora-scaled` hot-mounting.",
+        status,
+        detail,
+        size_hint,
     }
 }
